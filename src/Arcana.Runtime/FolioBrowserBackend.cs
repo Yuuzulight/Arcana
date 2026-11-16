@@ -217,6 +217,20 @@ public sealed class FolioBrowserBackend : IArcanaBrowserBackend
         public async Task<JsonElement> EvaluateAsync(string expression, CancellationToken cancellationToken = default)
         {
             ArgumentException.ThrowIfNullOrWhiteSpace(expression);
+            try { return await EvaluateExpressionAsync(expression, cancellationToken).ConfigureAwait(false); }
+            catch (InvalidOperationException error) when (IsSyntaxError(error.Message))
+            {
+                // Not one expression (several statements, a declaration): run it as a script. Nothing ran for the expression, so trying again is safe; the answer is the script's last value as text.
+                using var response = await _broker.RequestAsync("evaluate", new { expression }, cancellationToken).ConfigureAwait(false);
+                EnsureSuccess(response);
+                return JsonSerializer.SerializeToElement(response.RootElement.TryGetProperty("value", out var value) && value.ValueKind == JsonValueKind.String ? value.GetString() : null);
+            }
+        }
+
+        private static bool IsSyntaxError(string message) => message.StartsWith("Expected ", StringComparison.Ordinal) && message.Contains("(line ", StringComparison.Ordinal);
+
+        private async Task<JsonElement> EvaluateExpressionAsync(string expression, CancellationToken cancellationToken)
+        {
             var wrapped = $"JSON.stringify(({{ value: ({expression}) }}))";
             using var response = await _broker.RequestAsync("evaluate", new { expression = wrapped }, cancellationToken).ConfigureAwait(false);
             EnsureSuccess(response);
