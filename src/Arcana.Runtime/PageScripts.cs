@@ -29,15 +29,24 @@ internal static class PageScripts
             window[key] = state;
           }
           for (const [id, el] of state.elements) if (!el.isConnected) state.elements.delete(id);
-          const visible = el => {
-            if (el.closest('[hidden],[inert],[aria-hidden="true"]')) return false;
-            for (let node = el; node; node = node.parentElement) {
+          const hiddenCache = new Map();
+          const hidden = node => {
+            if (!node) return false;
+            let h = hiddenCache.get(node);
+            if (h === undefined) {
               const style = getComputedStyle(node);
-              if (style.display === 'none' || style.visibility === 'hidden' || style.visibility === 'collapse') return false;
+              h = style.display === 'none' || style.visibility === 'hidden' || style.visibility === 'collapse' ||
+                node.matches('[hidden],[inert],[aria-hidden="true"]') || hidden(node.parentElement);
+              hiddenCache.set(node, h);
             }
-            return true;
+            return h;
           };
-          const controls = Array.from(document.querySelectorAll('a[href],button,input,textarea,select,[role="button"],[role="link"],[contenteditable="true"]')).filter(visible);
+          const controls = [];
+          for (const el of document.querySelectorAll('a[href],button,input,textarea,select,[role="button"],[role="link"],[contenteditable="true"]')) {
+            if (hidden(el)) continue;
+            controls.push(el);
+            if (controls.length > 500) break;
+          }
           const elements = controls.slice(0, 500).map(el => {
             let id = state.ids.get(el);
             if (!id) { id = state.prefix + '-e' + (++state.next); state.ids.set(el, id); }
