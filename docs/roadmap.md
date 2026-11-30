@@ -16,7 +16,7 @@ Active follow-up. Resolve Practice Software Testing initialization errors, reche
 
 ## M3 — Live view, approvals, annotation
 
-Mana has panel and annotation integration. The local native frame regression passed on 2026-11-30 with changing PNG events from page timers, followed by client disconnect and page deletion. Verify reconnect, queue bounds, and the actual panel under [#38](https://github.com/Yuuzulight/Arcana/issues/38).
+Mana has panel and annotation integration. The native frame regression passed in hosted Windows qualification on 2026-11-30 with changing PNG events from page timers, followed by client disconnect and page deletion. Verify reconnect, queue bounds, and the actual panel under [#38](https://github.com/Yuuzulight/Arcana/issues/38).
 
 ## M4 — Manual control and handoff
 
@@ -24,7 +24,7 @@ Verify pointer, keyboard, scroll, annotation redaction, and same-tab hand-back o
 
 ## M5 — Folio qualification
 
-The published release records 14 broker tests passing. Later local candidates expand coverage. Rebuild clean source and run the shared contract and maintained sites on the same broker. See [readiness](m5-folio-readiness.md).
+The published release records 14 broker tests passing. The follow-up candidate passed all 16 required tests in hosted Windows CI on 2026-11-30. Maintained website coverage remains open. See [readiness](m5-folio-readiness.md).
 
 ## M6 — Publication and follow-up
 

@@ -15,3 +15,11 @@ Use Windows x64, the .NET 10 SDK, and Windows C++ build tools. Build the full Fo
 Run tools/package-win-x64.ps1 with -FolioPublish, -FolioCommit, and -OutputZip. Packaging records both source revisions and the broker hash and writes a ZIP checksum.
 
 See [architecture](docs/architecture.md), [roadmap](docs/roadmap.md), and [compatibility](docs/m2-parity.md) for verification boundaries. Code signing is postponed.
+
+## Current follow-up status
+
+Arcana 1.0.0 is published. [PR #39](https://github.com/Yuuzulight/Arcana/pull/39) updates the Folio follow-up candidate and documentation; it remains under review.
+
+On 2026-11-30, CI at Arcana `a24262e7aeae85470de10aa937e08a4a55c997c2` passed all 16 required native Folio tests with zero skips, 34 runtime tests, and two shutdown tests. It built and smoke-tested the Windows package with Folio `19dd4a139d66a704d4afc5f4bb259166ab04a496`. [Qualification run](https://github.com/Yuuzulight/Arcana/actions/runs/46367750064)
+
+The native frame test observes changing PNG images from page timers without screenshot polling. Actual Mana panel, reconnect, and overload checks remain under [#38](https://github.com/Yuuzulight/Arcana/issues/38). The latest recorded full website gate remains 54/57, with Practice Software Testing still failing in the later probe. See [compatibility](docs/m2-parity.md).

@@ -6,7 +6,7 @@ Folio supplies the renderer, JavaScript engine, and sandboxed content worker. It
 
 The loopback server requires a bearer token and checks request origins. Page operations and WebSocket events are scoped to a page identity. Document references are validated before input.
 
-The broker connection reader distinguishes replies from unsolicited events. Arcana forwards events to bounded subscriptions and releases subscriptions on disconnect. Folio encodes rendered frames as PNG for its native event stream. Verify autonomous page updates, queue bounds, tab close, and broker failure under [#38](https://github.com/Yuuzulight/Arcana/issues/38).
+The broker connection reader distinguishes replies from unsolicited events. Arcana forwards events to bounded subscriptions and releases subscriptions on disconnect. Folio encodes rendered frames as PNG for its native event stream. Hosted qualification verifies autonomous timer-driven PNG events, client disconnect, and tab deletion. Verify remaining panel, reconnect, overload, and broker-failure behavior under [#38](https://github.com/Yuuzulight/Arcana/issues/38).
 
 ## Storage and lifetime
 
