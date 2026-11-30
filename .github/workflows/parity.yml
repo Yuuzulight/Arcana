@@ -40,10 +40,11 @@ jobs:
           path: '**/TestResults/*.trx'
 
   combined-folio:
-    if: vars.ARCANA_FOLIO_QUALIFICATION_COMMIT != '' && (github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository)
+    if: github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository
     uses: ./.github/workflows/folio-qualification.yml
     with:
-      folio_commit: ${{ vars.ARCANA_FOLIO_QUALIFICATION_COMMIT }}
+      # This Arcana branch requires Folio's native event-streaming protocol.
+      folio_commit: '680b553b28dc40ded3823eba3ecfb78ad0c881b5'
 
   shutdown-contract:
     runs-on: windows-latest
