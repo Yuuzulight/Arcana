@@ -17,7 +17,7 @@ The standalone Folio content broker and worker running in the Windows AppContain
 | Storage partitioning and retention | `localStorage` and `sessionStorage` partition by origin and retain across back-navigation and reload without leaking across origins; `localStorage` persists across broker restarts when given the same profile directory. | Verified in `FolioNavigationRetainsStorageWithoutExposingItToAnotherOrigin` and `FolioStoragePersistsAcrossBrowserRestartsWithSameProfile`. |
 | Cookies, logs, viewport, interception, events | Cookie get/set, console and network logs (captured from before the page loads), viewport resize, request interception rules, hover, right/double click, file upload, and `/v1/events` frames (screencast, console, network, download) run through the broker. | Covered by `FolioApiSupportsCookiesLogsViewportInputInterceptionAndEvents`. |
 | Large pages | A page snapshot reads every control's rectangle; element bounds come from one layout walk, so pages with hundreds of links stay inside the engine's script memory budget. | Folio `ElementBoundsTests`. |
-| Release packaging | The self-contained Windows release package ships Folio as the default engine and rejects Obscura backend selection. | Verified in packaging and smoke tests. |
+| Release packaging | The self-contained Windows release package ships Folio as the default engine and accepts Folio backend selection only. | Verified in packaging and smoke tests. |
 
 ## Combined Windows qualification
 
@@ -48,4 +48,4 @@ Test report archived: `artifacts/folio-qualification/folio-98eba719d50c4761a5fcd
 
 ## M6 Cutover
 
-Folio is cut over as the default engine in Arcana (`ArcanaOptions.DefaultBackend = "folio"`). The packaged release build rejects Obscura backend selection, running solely on Folio with explicit OS default browser handoff.
+Folio is cut over as the default engine in Arcana (`ArcanaOptions.DefaultBackend = "folio"`). The packaged release build accepts Folio backend selection only, running solely on Folio with explicit OS default browser handoff.

@@ -13,6 +13,58 @@ namespace Arcana.Runtime.Tests;
 public sealed class FolioApiBackendTests
 {
     [TestMethod]
+    public async Task FolioStreamsChangingFramesWithoutPageApiPolling()
+    {
+        var executable = Environment.GetEnvironmentVariable("ARCANA_TEST_FOLIO_BROKER");
+        if (string.IsNullOrWhiteSpace(executable)) Assert.Inconclusive("Set ARCANA_TEST_FOLIO_BROKER to the native broker.");
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(25));
+        await using var browser = new FolioBrowserBackend(executable!);
+        await using var api = new ArcanaApiServer(browser, "folio-native-frames");
+        api.Start();
+        using var client = new HttpClient { BaseAddress = api.Endpoint };
+        client.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", "folio-native-frames");
+        using var created = await client.PostAsJsonAsync("v1/pages", new
+        {
+            html = "<!doctype html><body><div id='counter'>0</div><script>let n=0;setInterval(()=>{document.querySelector('#counter').textContent=String(++n);document.body.style.background=n%2?'red':'blue';},300)</script></body>"
+        }, timeout.Token);
+        Assert.AreEqual(HttpStatusCode.Created, created.StatusCode, await created.Content.ReadAsStringAsync(timeout.Token));
+        var page = await created.Content.ReadFromJsonAsync<JsonElement>(cancellationToken: timeout.Token);
+        var id = page.GetProperty("pageId").GetString();
+        using var socket = new System.Net.WebSockets.ClientWebSocket();
+        socket.Options.SetRequestHeader("Authorization", "Bearer folio-native-frames");
+        await socket.ConnectAsync(new UriBuilder(api.Endpoint) { Scheme = "ws", Path = "v1/events", Query = $"pageId={id}" }.Uri, timeout.Token);
+        var frames = new HashSet<string>(StringComparer.Ordinal);
+        var receivedFrames = 0;
+        var buffer = new byte[8192];
+        while (receivedFrames < 3)
+        {
+            using var message = new MemoryStream();
+            System.Net.WebSockets.ValueWebSocketReceiveResult received;
+            do
+            {
+                received = await socket.ReceiveAsync(buffer.AsMemory(), timeout.Token);
+                Assert.AreEqual(System.Net.WebSockets.WebSocketMessageType.Text, received.MessageType);
+                message.Write(buffer, 0, received.Count);
+                Assert.IsTrue(message.Length < 16 * 1024 * 1024, "Frame event exceeded the test message limit.");
+            } while (!received.EndOfMessage);
+            using var evt = JsonDocument.Parse(message.ToArray());
+            if (evt.RootElement.GetProperty("name").GetString() != "Page.screencastFrame") continue;
+            Assert.AreEqual(id, evt.RootElement.GetProperty("pageId").GetString());
+            var data = evt.RootElement.GetProperty("data");
+            var png = data.GetProperty("data").GetBytesFromBase64();
+            CollectionAssert.AreEqual(new byte[] { 137, 80, 78, 71, 13, 10, 26, 10 }, png[..8]);
+            Assert.IsTrue(data.GetProperty("metadata").GetProperty("width").GetInt32() > 0);
+            frames.Add(Convert.ToBase64String(png));
+            receivedFrames++;
+        }
+        Assert.IsTrue(frames.Count > 1, "Timer-driven page changes must produce different frames without API polling.");
+        using var closeTimeout = new CancellationTokenSource(TimeSpan.FromSeconds(3));
+        await socket.CloseAsync(System.Net.WebSockets.WebSocketCloseStatus.NormalClosure, "finished", closeTimeout.Token);
+        using var deleted = await client.DeleteAsync($"v1/pages/{id}", timeout.Token);
+        Assert.AreEqual(HttpStatusCode.NoContent, deleted.StatusCode);
+    }
+
+    [TestMethod]
     public async Task FolioApiDeletesTheTabAfterItsBrokerExits()
     {
         var executable = Environment.GetEnvironmentVariable("ARCANA_TEST_FOLIO_BROKER");
