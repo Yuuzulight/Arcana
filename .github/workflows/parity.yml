@@ -44,7 +44,7 @@ jobs:
     uses: ./.github/workflows/folio-qualification.yml
     with:
       # This Arcana branch requires Folio's native event-streaming protocol.
-      folio_commit: 'a0b3d03adf4c59c526abba062fe2365608c93a4e'
+      folio_commit: '19dd4a139d66a704d4afc5f4bb259166ab04a496'
 
   shutdown-contract:
     runs-on: windows-latest
