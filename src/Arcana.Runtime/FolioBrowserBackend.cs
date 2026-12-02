@@ -377,13 +377,11 @@ public sealed class FolioBrowserBackend : IArcanaBrowserBackend
 
         public IArcanaEventSubscription Subscribe(string? method = null, int capacity = 256)
         {
-            var subscription = new CdpSubscription(method, null, capacity, sub => _subscriptions.TryRemove(sub, out _));
-            if (Volatile.Read(ref _closed) != 0)
-            {
-                subscription.Complete();
-                return subscription;
-            }
+            var subscription = new CdpSubscription(method, null, capacity, sub => _subscriptions.TryRemove(sub, out _),
+                keepLatest: method == "Page.screencastFrame");
             _subscriptions[subscription] = 0;
+            if (Volatile.Read(ref _closed) != 0)
+                subscription.Complete();
             return subscription;
         }
 

@@ -323,7 +323,13 @@ public sealed class ArcanaApiServer : IAsyncDisposable
     {
         var id = context.Request.QueryString["pageId"];
         if (id is null || !_pages.TryGetValue(id, out var page)) { await ErrorAsync(context.Response, 404, "page_not_found", "A pageId query parameter is required."); return; }
-        using var events = page.Subscribe();
+        var eventName = context.Request.QueryString["event"];
+        if (eventName is not null && eventName.Length == 0)
+        {
+            await ErrorAsync(context.Response, 400, "invalid_event", "The event filter cannot be empty.");
+            return;
+        }
+        using var events = page.Subscribe(eventName, capacity: eventName == "Page.screencastFrame" ? 2 : 256);
         var socket = (await context.AcceptWebSocketAsync(null).ConfigureAwait(false)).WebSocket;
         using var socketLifetime = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         Task? sendEvents = null;

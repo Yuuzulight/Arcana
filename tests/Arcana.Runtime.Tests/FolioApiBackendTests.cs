@@ -32,7 +32,7 @@ public sealed class FolioApiBackendTests
         var id = page.GetProperty("pageId").GetString();
         using var socket = new System.Net.WebSockets.ClientWebSocket();
         socket.Options.SetRequestHeader("Authorization", "Bearer folio-native-frames");
-        await socket.ConnectAsync(new UriBuilder(api.Endpoint) { Scheme = "ws", Path = "v1/events", Query = $"pageId={id}" }.Uri, timeout.Token);
+        await socket.ConnectAsync(new UriBuilder(api.Endpoint) { Scheme = "ws", Path = "v1/events", Query = $"pageId={id}&event=Page.screencastFrame" }.Uri, timeout.Token);
         var frames = new HashSet<string>(StringComparer.Ordinal);
         var receivedFrames = 0;
         var buffer = new byte[8192];
@@ -48,7 +48,7 @@ public sealed class FolioApiBackendTests
                 Assert.IsTrue(message.Length < 16 * 1024 * 1024, "Frame event exceeded the test message limit.");
             } while (!received.EndOfMessage);
             using var evt = JsonDocument.Parse(message.ToArray());
-            if (evt.RootElement.GetProperty("name").GetString() != "Page.screencastFrame") continue;
+            Assert.AreEqual("Page.screencastFrame", evt.RootElement.GetProperty("name").GetString());
             Assert.AreEqual(id, evt.RootElement.GetProperty("pageId").GetString());
             var data = evt.RootElement.GetProperty("data");
             var png = data.GetProperty("data").GetBytesFromBase64();
