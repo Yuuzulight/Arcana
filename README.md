@@ -6,7 +6,7 @@ Arcana 1.0 ships with Folio. The source tree still has the historical [Obscura](
 
 The engine-neutral Page API contract covers pages, stable references, forms, input, capture, storage, tabs, and event subscriptions. See the [roadmap](docs/roadmap.md) and [parity matrix](docs/parity.md) for backend coverage and qualification status.
 
-The Obscura source pin lives in `engine.lock.json`. The patches in `engine-patches/` cover CDP child frames, multipart uploads, and frame navigation. Arcana's explicit fallback opens the browser registered as the Windows default.
+The Folio source pin lives in `folio.lock.json`, and CI qualifies every change against it. The Obscura source pin lives in `engine.lock.json`. The patches in `engine-patches/` cover CDP child frames, multipart uploads, and frame navigation. Arcana's explicit fallback opens the browser registered as the Windows default.
 
 ## Install, build, and test
 

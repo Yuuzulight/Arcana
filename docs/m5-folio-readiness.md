@@ -43,6 +43,10 @@ The command uses the exact single broker executable for all fourteen required Fo
 
 Test report archived: `artifacts/folio-qualification/folio-aa483096ac324ea7879fa6f11371967e.trx`.
 
+## Windows CI gate
+
+The Folio pin lives in `folio.lock.json`. Every push and pull request, forks included, runs the `combined-folio` job in [parity.yml](../.github/workflows/parity.yml), which calls [folio-qualification.yml](../.github/workflows/folio-qualification.yml) with that commit. The workflow checks out Folio at the pin, publishes the standalone `win-x64` broker, confirms its build manifest matches the clean pinned revision, and requires exactly the fourteen tests above to pass once each. It then packages the Windows build and verifies the package's provenance, its refusal of the Obscura backend, and an HTTPS smoke page. Moving to a newer Folio build is a reviewed change to `folio.lock.json`.
+
 ## M6 Cutover
 
 Folio is cut over as the default engine in Arcana (`ArcanaOptions.DefaultBackend = "folio"`). The packaged release build rejects Obscura backend selection, running solely on Folio with explicit OS default browser handoff.
