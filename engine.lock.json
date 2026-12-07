@@ -1,7 +1,7 @@
 {
   "repository": "h4ckf0r0day/obscura",
-  "version": "main-bd9529418b7fa975b50eabeac415cfaaa865a588+arcana1",
-  "sourceCommit": "bd9529418b7fa975b50eabeac415cfaaa865a588",
+  "version": "main-12e818f81165f01bc8a6730125c8e676d891a403",
+  "sourceCommit": "12e818f81165f01bc8a6730125c8e676d891a403",
   "patches": [
     {
       "name": "0001-Child-frames-work-for-CDP-clients-contexts-evaluatio.patch",
