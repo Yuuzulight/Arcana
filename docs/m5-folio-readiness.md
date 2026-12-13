@@ -1,52 +1,28 @@
-# M5 Folio backend readiness
+# Folio backend readiness
 
-**Status: Qualified and verified.**
+## Published release
 
-The standalone Folio content broker and worker running in the Windows AppContainer sandbox are qualified across all fourteen required integration tests against pinned Folio commit `8369feed0bd96f94bd693b806584a5a63c9ec0a8` (content broker SHA-256 `cd812337cc4e1052be83a333a91e86a939bb40cbf2840e0f6ff50e5b3b38f5cb`).
+[Arcana 1.0.0](https://github.com/Yuuzulight/Arcana/releases/tag/v1.0.0) identifies Arcana `8883ac59505a1dc59fd1c8b9f950d36bd066a973` and Folio `8369feed0bd96f94bd693b806584a5a63c9ec0a8`. Its release notes record 14 required broker tests passing.
 
-## Verified slice
+## Follow-up candidate
 
-| Capability | Current evidence | Boundary |
-|---|---|---|
-| API backend startup | `api --backend=folio` starts the real broker and worker; broker handshake confirms sandboxing. | Windows only; requires a broker-enabled `Folio.ContentHost` build. |
-| Inline fixture lifecycle | `POST /v1/pages` with inline HTML at `about:blank`, page snapshot/evaluation, and `DELETE` run through the sandboxed worker. | HTML is limited to 1 MiB. An inline document uses about:blank. |
-| Process cleanup | Arcana API integration test kills the Arcana host without killing descendants and confirms broker and worker exit. Folio PR #792 also covers idle and active parent-loss cleanup. | Handled via Job Object and parent process watch. |
-| HTTPS navigation | Repeat `--folio-allow-origin=HTTPS_URL` to allow specific origins or path prefixes. Verified on public HTTPS fixtures, redirect handling, and policy refusal. | Without an allowed origin, the broker runs offline. |
-| Screenshots | The v1 screenshot route returns the sandboxed renderer's PNG bytes. | JPEG returns HTTP 501. |
-| Coordinate and reference input | Pointer click, keyboard type, select, press, and scroll forward directly to the document. | Covered by `FolioApiForwardsPointerKeyboardTextAndWheelToDocument`. |
-| Storage partitioning and retention | `localStorage` and `sessionStorage` partition by origin and retain across back-navigation and reload without leaking across origins; `localStorage` persists across broker restarts when given the same profile directory. | Verified in `FolioNavigationRetainsStorageWithoutExposingItToAnotherOrigin` and `FolioStoragePersistsAcrossBrowserRestartsWithSameProfile`. |
-| Release packaging | The self-contained Windows release package ships Folio as the default engine and rejects Obscura backend selection. | Verified in packaging and smoke tests. |
+On 2026-11-30, [the branch CI run](https://github.com/Yuuzulight/Arcana/actions/runs/46367750064) passed all 16 required Folio tests with zero failures and zero skips at Arcana `a24262e7aeae85470de10aa937e08a4a55c997c2`. It also passed 34 runtime tests and two shutdown tests.
 
-## Combined Windows qualification
+- Folio source revision `19dd4a139d66a704d4afc5f4bb259166ab04a496`.
+- Native broker SHA-256 `7d1da356fedbd28408bad77088acd31a2b7a5d4b1ae7be7289f807f04e3849ab`.
+- Test report `folio-0487769dd4914b34af9cf51cf44edad2.trx` in the qualification artifact.
+- The workflow builds the broker from clean pinned source, packages the matching Arcana build, verifies package provenance, and smoke-tests the extracted Windows executable on HTTPS.
 
-Run from the Arcana checkout with the qualified Folio broker:
+The suite covers sandbox startup, process lifetime, request cancellation, navigation policy, external scripts, storage persistence and isolation, input, diagnostics, interception, and native frame delivery. The frame test receives three PNG events while a page timer changes rendering, verifies different image data, then disconnects the client and deletes its tab.
 
-```powershell
-pwsh -NoProfile -File tools/test-folio-qualification.ps1 -Broker D:/GitHub Projects/Folio/artifacts/content-host/Folio.ContentHost.exe
-```
+## Remaining acceptance
 
-The command uses the exact single broker executable for all fourteen required Folio integration tests. All 14 tests passed:
-- `FolioApiUsesSandboxedInlineDocumentAndRejectsUnsupportedOperations` (Passed)
-- `FolioPageRemainsUsableAfterAPreCanceledRequest` (Passed)
-- `FolioConnectionClosesAfterBrokerProcessExits` (Passed)
-- `FolioApiDeletesTheTabAfterItsBrokerExits` (Passed)
-- `FolioNavigationRefusesAnUnlistedOriginAndRetiresThePage` (Passed)
-- `FolioNavigationLoadsTheAllowedHttpsDocument` (Passed)
-- `FolioNavigationRefusesARedirectOutsideTheAllowedPath` (Passed)
-- `FolioNavigationRunsARelativeExternalScript` (Passed)
-- `ArcanaCliDoesNotReportReadyWhenFolioDisablesTheSandbox` (Passed)
-- `FolioApiForwardsPointerKeyboardTextAndWheelToDocument` (Passed)
-- `FolioBrokerRunsDomMutationAndProducesARealRenderedFrame` (Passed)
-- `ArcanaHostExitReleasesBrokerAndSandboxWorker` (Passed)
-- `FolioNavigationRetainsStorageWithoutExposingItToAnotherOrigin` (Passed)
-- `FolioStoragePersistsAcrossBrowserRestartsWithSameProfile` (Passed)
-
-Test report archived: `artifacts/folio-qualification/folio-aa483096ac324ea7879fa6f11371967e.trx`.
+Mana package verification is tracked in [#38](https://github.com/Yuuzulight/Arcana/issues/38). Broader website qualification remains open in [M2](m2-parity.md).
 
 ## Windows CI gate
 
-The Folio pin lives in `folio.lock.json`. Every push and pull request, forks included, runs the `combined-folio` job in [parity.yml](../.github/workflows/parity.yml), which calls [folio-qualification.yml](../.github/workflows/folio-qualification.yml) with that commit. The workflow checks out Folio at the pin, publishes the standalone `win-x64` broker, confirms its build manifest matches the clean pinned revision, and requires exactly the fourteen tests above to pass once each. It then packages the Windows build and verifies the package's provenance, its refusal of the Obscura backend, and an HTTPS smoke page. Moving to a newer Folio build is a reviewed change to `folio.lock.json`.
+The `combined-folio` job in [parity.yml](../.github/workflows/parity.yml) reads the revision from `folio.lock.json`. Its [qualification workflow](../.github/workflows/folio-qualification.yml) builds the Windows x64 broker from clean source and requires all 16 checks to pass. It packages the matching Arcana revision, checks the package provenance, and smoke-tests HTTPS navigation.
 
-## M6 Cutover
+## Reproduce
 
-Folio is cut over as the default engine in Arcana (`ArcanaOptions.DefaultBackend = "folio"`). The packaged release build rejects Obscura backend selection, running solely on Folio with explicit OS default browser handoff.
+Build the pinned Folio native host and run `tools/test-folio-qualification.ps1 -Broker PATH_TO_FOLIO_CONTENT_HOST`. Archive the emitted JSON metadata and TRX report together with the native build manifest. Use `tools/package-win-x64.ps1` from clean source to create the Windows candidate and checksum.

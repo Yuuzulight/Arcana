@@ -39,6 +39,7 @@ try {
     if ($LASTEXITCODE) { throw "Folio qualification failed. Report: $trxPath" }
     [xml]$trx = Get-Content -LiteralPath $trxPath -Raw
     $required = @(
+        'FolioStreamsChangingFramesWithoutPageApiPolling'
         'FolioApiUsesSandboxedInlineDocumentAndRejectsUnsupportedOperations'
         'FolioPageRemainsUsableAfterAPreCanceledRequest'
         'FolioConnectionClosesAfterBrokerProcessExits'
@@ -49,6 +50,7 @@ try {
         'FolioNavigationRunsARelativeExternalScript'
         'FolioNavigationRetainsStorageWithoutExposingItToAnotherOrigin'
         'FolioStoragePersistsAcrossBrowserRestartsWithSameProfile'
+        'FolioApiSupportsCookiesLogsViewportInputInterceptionAndEvents'
         'ArcanaCliDoesNotReportReadyWhenFolioDisablesTheSandbox'
         'FolioApiForwardsPointerKeyboardTextAndWheelToDocument'
         'FolioBrokerRunsDomMutationAndProducesARealRenderedFrame'

@@ -18,10 +18,13 @@ public sealed class CdpSubscription : IArcanaEventSubscription
     private readonly string? _session;
     private readonly Action<CdpSubscription> _remove;
 
-    internal CdpSubscription(string? method, string? session, int capacity, Action<CdpSubscription> remove)
+    internal CdpSubscription(string? method, string? session, int capacity, Action<CdpSubscription> remove, bool keepLatest = false)
     {
         _method = method; _session = session; _remove = remove;
-        _events = Channel.CreateBounded<CdpEvent>(new BoundedChannelOptions(capacity) { FullMode = BoundedChannelFullMode.Wait });
+        _events = Channel.CreateBounded<CdpEvent>(new BoundedChannelOptions(capacity)
+        {
+            FullMode = keepLatest ? BoundedChannelFullMode.DropOldest : BoundedChannelFullMode.Wait,
+        });
     }
 
     public IAsyncEnumerable<CdpEvent> ReadAllAsync(CancellationToken cancellationToken = default) => _events.Reader.ReadAllAsync(cancellationToken);

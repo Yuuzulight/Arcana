@@ -65,6 +65,22 @@ public sealed class CdpConnectionTests
         await Assert.ThrowsExceptionAsync<System.Threading.Channels.ChannelClosedException>(async () => await subscription.ReadAsync());
     }
 
+    [TestMethod]
+    public async Task SlowFrameSubscriberKeepsOnlyTheNewestFrames()
+    {
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+        using var subscription = new CdpSubscription("Page.screencastFrame", null, 2, _ => { }, keepLatest: true);
+        for (var frame = 1; frame <= 10; frame++)
+            subscription.Publish(new CdpEvent("Page.screencastFrame", JsonSerializer.SerializeToElement(frame), null));
+        subscription.Publish(new CdpEvent("Network.responseReceived", default, null));
+        subscription.Complete();
+
+        var frames = new List<int>();
+        await foreach (var evt in subscription.ReadAllAsync(deadline.Token))
+            frames.Add(evt.Parameters.GetInt32());
+        CollectionAssert.AreEqual(new[] { 9, 10 }, frames);
+    }
+
     private static async Task<WebSocket> AcceptWebSocketAsync(TcpListener listener, CancellationToken ct)
     {
         var client = await listener.AcceptTcpClientAsync(ct);

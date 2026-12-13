@@ -11,6 +11,7 @@ The page API is the engine-neutral boundary for Mana. The current .NET API is th
 - JSON uses UTF-8. Unknown request fields are ignored; unknown operation names and malformed required fields return `400`.
 - `GET /v1/health` returns `{ "apiVersion": "v1", "engine": { ... } }` and does not create a browser page.
 - WebSocket events use `GET /v1/events`; each message is `{ "type": "event", "pageId": "...", "name": "...", "data": { ... } }`.
+- Pass `event=Page.screencastFrame` to receive only rendered frames. Folio retains at most two queued frames per filtered subscription and replaces the oldest queued frame when the client falls behind.
 
 ## Page lifecycle
 
