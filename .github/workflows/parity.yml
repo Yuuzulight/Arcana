@@ -39,12 +39,30 @@ jobs:
           name: parity-results
           path: '**/TestResults/*.trx'
 
+  folio-pin:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      commit: ${{ steps.pin.outputs.commit }}
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      - name: Read the pinned Folio commit
+        id: pin
+        shell: pwsh
+        run: |
+          $lock = Get-Content folio.lock.json -Raw | ConvertFrom-Json
+          if ($lock.repository -cne 'Yuuzulight/Folio') { throw "folio.lock.json must pin Yuuzulight/Folio, not '$($lock.repository)'." }
+          if ($lock.sourceCommit -cnotmatch '^[0-9a-f]{40}$') { throw 'folio.lock.json must hold the full lowercase Folio commit SHA.' }
+          "commit=$($lock.sourceCommit)" | Out-File $env:GITHUB_OUTPUT -Append
+          "Pinned Folio commit: $($lock.sourceCommit)"
+
   combined-folio:
-    if: github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository
+    needs: folio-pin
     uses: ./.github/workflows/folio-qualification.yml
     with:
-      # This Arcana branch requires Folio's native event-streaming protocol.
-      folio_commit: '19dd4a139d66a704d4afc5f4bb259166ab04a496'
+      folio_commit: ${{ needs.folio-pin.outputs.commit }}
 
   shutdown-contract:
     runs-on: windows-latest

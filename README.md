@@ -8,6 +8,8 @@ Download the Windows x64 ZIP and checksum from the [release page](https://github
 
 Start the API with Arcana.Cli.exe api --folio-allow-origin=https://example.com. Use the endpoint and bearer token printed at startup. Configure allowed destinations explicitly and use --profile=DIR for a persistent profile.
 
+CI qualifies the Folio revision in `folio.lock.json`. The Obscura parity job uses the separate pin in `engine.lock.json`.
+
 ## Build and qualify
 
 Use Windows x64, the .NET 10 SDK, and Windows C++ build tools. Build the full Folio native content-host publish from a pinned clean revision. Build Arcana.slnx in Release, then run tools/test-folio-qualification.ps1 with -Broker pointing at that host.
@@ -18,8 +20,8 @@ See [architecture](docs/architecture.md), [roadmap](docs/roadmap.md), and [compa
 
 ## Current follow-up status
 
-Arcana 1.0.0 is published. [PR #39](https://github.com/Yuuzulight/Arcana/pull/39) updates the Folio follow-up candidate and documentation; it remains under review.
+The [Arcana 1.0.0 release](https://github.com/Yuuzulight/Arcana/releases/tag/v1.0.0) records the source revisions used for that Windows package.
 
 On 2026-11-30, CI at Arcana `a24262e7aeae85470de10aa937e08a4a55c997c2` passed all 16 required native Folio tests with zero skips, 34 runtime tests, and two shutdown tests. It built and smoke-tested the Windows package with Folio `19dd4a139d66a704d4afc5f4bb259166ab04a496`. [Qualification run](https://github.com/Yuuzulight/Arcana/actions/runs/46367750064)
 
-The native frame test observes changing PNG images from page timers without screenshot polling. Actual Mana panel, reconnect, and overload checks remain under [#38](https://github.com/Yuuzulight/Arcana/issues/38). The latest recorded full website gate remains 54/57, with Practice Software Testing still failing in the later probe. See [compatibility](docs/m2-parity.md).
+The native frame test observes changing PNG images from page timers without screenshot polling. Mana package verification is tracked in [#38](https://github.com/Yuuzulight/Arcana/issues/38). See [compatibility](docs/m2-parity.md) for the website gate.

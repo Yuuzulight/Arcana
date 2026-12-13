@@ -17,7 +17,11 @@ The suite covers sandbox startup, process lifetime, request cancellation, naviga
 
 ## Remaining acceptance
 
-[PR #39](https://github.com/Yuuzulight/Arcana/pull/39) remains in review. Actual Mana panel behavior, reconnect and overload verification remain under [#38](https://github.com/Yuuzulight/Arcana/issues/38). Broader website qualification remains open in [M2](m2-parity.md). These results do not replace the published package or establish that every website works.
+Mana package verification is tracked in [#38](https://github.com/Yuuzulight/Arcana/issues/38). Broader website qualification remains open in [M2](m2-parity.md).
+
+## Windows CI gate
+
+The `combined-folio` job in [parity.yml](../.github/workflows/parity.yml) reads the revision from `folio.lock.json`. Its [qualification workflow](../.github/workflows/folio-qualification.yml) builds the Windows x64 broker from clean source and requires all 16 checks to pass. It packages the matching Arcana revision, checks the package provenance, and smoke-tests HTTPS navigation.
 
 ## Reproduce
 
