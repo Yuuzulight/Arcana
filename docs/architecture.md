@@ -54,3 +54,32 @@ a rejected unauthenticated evaluation with no title change, an authenticated
 mutation, broker exit code zero, tab removal and rejection of a stale page ID.
 Mana owns interactive tool approval. These tests cover the API authorization
 boundary only.
+
+### Headless approval integration
+
+The separate Node test exercises Arcana panel `perform`, Mana `executePanel`,
+the real Mana approval gate, Mana's Page API client, the local Release CLI and
+the extracted native broker. It supplies a fixed session and programmatic
+decisions in place of the desktop UI. With the same valid bearer throughout,
+denial must return `approval_required` and leave the page blank with zero visits.
+A new forced review followed by `allow-once` must produce exactly one visit
+to the loopback destination. The fixture closes the page before stopping the CLI.
+
+After the .NET test above, point `ARCANA_TEST_MANA` to a trusted Mana checkout
+with its node-bot dependencies available. The local run used an isolated source
+export of Mana `387650ba66fe3439dfec96102eefc3e277d4955c` with ws 8.21.1
+and Node 22.23.4.
+
+```powershell
+$env:ARCANA_TEST_MANA=(Resolve-Path artifacts/324).Path # local export alongside the package
+node --test --test-concurrency=1 tools/test-mana-approval.mjs
+```
+
+The verified broker for this run was also `1ab2757c`. On December 25, 2026,
+[Folio CI run 51798417011](https://github.com/Yuuzulight/Folio/actions/runs/51798417011)
+for `8568f766` exposed six artifacts covering render output, canvas frames,
+package consumer checks and RTC interop. None was a native host package.
+The latest Arcana package predated this revision. Folio's
+[publish script](https://github.com/Yuuzulight/Folio/blob/8568f7665ae7f15efac2321fbf5e5957ef39c2d1/tools/publish-content-host.ps1)
+requires NativeAOT and rejects managed executables. Exact-pin execution
+therefore remains pending a native package.
