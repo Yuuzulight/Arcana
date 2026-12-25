@@ -625,10 +625,17 @@ public sealed class FolioBrowserBackend : IArcanaBrowserBackend
             {
                 using var hello = await connection.RequestAsync("hello", new { }, cancellationToken).ConfigureAwait(false);
                 EnsureSuccess(hello);
-                if (!hello.RootElement.TryGetProperty("sandboxed", out var sandboxed) || sandboxed.ValueKind != JsonValueKind.True)
+                var root = hello.RootElement;
+                if (!root.TryGetProperty("apiVersion", out var api) || !api.ValueEquals("v1") ||
+                    !root.TryGetProperty("engine", out var engine) || engine.ValueKind != JsonValueKind.Object ||
+                    !engine.TryGetProperty("protocol", out var protocol) || protocol.ValueKind != JsonValueKind.Number ||
+                    !protocol.TryGetInt32(out var version) || version != 1)
+                    throw new InvalidOperationException("Expected Folio broker API v1 and content protocol 1.");
+                if (!root.TryGetProperty("sandboxed", out var sandboxed) || sandboxed.ValueKind != JsonValueKind.True)
                     throw new InvalidOperationException("Folio broker did not confirm its sandboxed content process.");
-                var networkEnabled = hello.RootElement.TryGetProperty("networkEnabled", out var network) && network.ValueKind == JsonValueKind.True;
-                if (networkEnabled != (allowedOrigins.Length > 0 || allowPrivateNetwork))
+                var expectedNetwork = allowedOrigins.Length > 0 || allowPrivateNetwork;
+                if (!root.TryGetProperty("networkEnabled", out var network) ||
+                    network.ValueKind != (expectedNetwork ? JsonValueKind.True : JsonValueKind.False))
                     throw new InvalidOperationException("Folio broker did not confirm the requested network policy.");
                 return connection;
             }

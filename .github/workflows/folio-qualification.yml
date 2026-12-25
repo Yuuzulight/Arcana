@@ -80,6 +80,14 @@ jobs:
           if ($page.Url -ne 'https://httpbingo.org/html' -or $page.Text -notmatch 'Moby-Dick') {
             throw 'The packaged Folio browser did not render the HTTPS smoke page.'
           }
+      - name: Verify packaged broker lifecycle on loopback
+        shell: pwsh
+        env:
+          FOLIO_GPU_WORKER: '0'
+          DOTNET_PROCESSOR_COUNT: '1'
+        run: |
+          $env:ARCANA_TEST_PACKAGE = Join-Path $env:RUNNER_TEMP 'arcana-qualified-package'
+          dotnet test tests/Arcana.Runtime.Tests -c Release -m:1 -p:ArcanaFolioOnly=true --filter FullyQualifiedName~PackagedBrokerTests -- RunConfiguration.MaxCpuCount=1
       - uses: actions/upload-artifact@v7.0.2
         with:
           name: qualified-windows-package
