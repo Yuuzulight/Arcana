@@ -28,4 +28,4 @@ The native frame test observes changing PNG images from page timers without scre
 
 ## License
 
-Arcana is available under the [Mashiron License, Version 1.0 ? Non-Commercial (Mashiron-NC-1.0)](LICENSE). Contact Mashiron Labs for commercial licensing. See [NOTICE](NOTICE) for attribution and third-party component licenses.
+Arcana is available under the [Mashiron License, Version 1.0 (Mashiron-1.0)](LICENSE). You may use Arcana in commercial projects subject to the license terms, including attribution and restrictions on third-party AI training. See [NOTICE](NOTICE) for attribution and third-party component licenses.
