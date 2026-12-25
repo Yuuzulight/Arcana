@@ -15,3 +15,42 @@ Local storage belongs to an origin and persistent profile. Session storage belon
 ## Handoff
 
 An explicit user action opens a validated HTTP or HTTPS URL in the OS default browser. Mana handles approvals and sensitive-page checks.
+
+## Packaged broker qualification
+
+Arcana base `a331ad7a6bb3884bebb79bbde122c87f0242167c` pinned Folio
+`1ab2757c1d8ef06420ef1c5253ab419ab4ea2feb`. The updated lock selects Folio main
+`8568f7665ae7f15efac2321fbf5e5957ef39c2d1`. The two trees match under
+`tools/Folio.ContentHost`. Changes outside that directory include Windows sandbox
+permissions and WebRTC, so the new native build requires separate qualification.
+
+The inspected Mana installation pinned Arcana `3ed63bf5cc4c36a8aff0276f9f413bcc102e7364`
+and Folio `8369feed0bd96f94bd693b806584a5a63c9ec0a8` (verified executable SHA-256
+`564d355513abbe3d4558c2e2ebd7bc7c4c818a7719c18dae55d301e21fa424d7`).
+That broker accepts parent PID and origin arguments but rejects the newer
+`--stream-events` and `--allow-private-network` flags before hello. Keep the
+runtime and engine together when upgrading.
+
+Arcana starts one headless broker per tab with `--broker --arcana-parent-pid=<pid> --stream-events`.
+The stdio hello must succeed with `apiVersion=v1`, `engine.protocol=1`,
+`sandboxed=true` and a boolean `networkEnabled` matching whether any origin or
+private network access was requested. Closing the page sends `close`.
+
+For the local run, extract `arcana-win-x64.zip` from [Arcana CI artifact 17848129101](https://api.github.com/repos/Yuuzulight/Arcana/actions/artifacts/17848129101)
+into `artifacts/324`. The tested native broker was the base pin `1ab2757c`,
+SHA-256 `c3e6ce4df20f0c12b9971c5311d7144bec1fc267256fa5695f2d277d3911efa5`.
+The tests run the local Arcana API against the extracted broker. Combined qualification
+uses its newly packaged broker instead.
+
+```powershell
+$env:FOLIO_GPU_WORKER='0'
+$env:DOTNET_PROCESSOR_COUNT='1'
+$env:ARCANA_TEST_PACKAGE=(Resolve-Path artifacts/324).Path
+dotnet test tests/Arcana.Runtime.Tests -c Release -m:1 -p:ArcanaFolioOnly=true --filter FullyQualifiedName~PackagedBrokerTests -- RunConfiguration.MaxCpuCount=1
+```
+
+The fixtures check offline startup, a denied destination, loopback navigation,
+a rejected unauthenticated evaluation with no title change, an authenticated
+mutation, broker exit code zero, tab removal and rejection of a stale page ID.
+Mana owns interactive tool approval. These tests cover the API authorization
+boundary only.
