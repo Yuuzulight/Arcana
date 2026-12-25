@@ -63,6 +63,7 @@ try {
     } | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $package 'arcana-build.json')
 
     $archive = Join-Path $stage 'Arcana.zip'
+    Copy-Item -LiteralPath (Join-Path $repo 'panel') -Destination $package -Recurse
     Compress-Archive -Path (Join-Path $package '*') -DestinationPath $archive
     $hash = (Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash.ToLowerInvariant()
     New-Item -ItemType Directory -Force -Path (Split-Path -Parent $output) | Out-Null
