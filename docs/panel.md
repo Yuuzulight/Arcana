@@ -11,10 +11,10 @@ to include activity outside the panel. Avoid double wrapping the panel client.
 
 ## Host contract
 
-- Provide a stable profile string and private persistent Web Storage-compatible
+- Provide a stable opaque profile string (whitespace is significant) and private persistent Web Storage-compatible
   storage. Use a separate profile store per user. The panel never exports cookies
-  or origin storage. Saving rejects the whole set for unsupported URLs.
-- activePage() returns the selected page ID. orderedTabs() returns the authenticated
+  or origin storage. Workspaces accept 1 to 50 tabs. Saving rejects the whole set for unsupported URLs.
+- activePage() returns the selected page ID. orderedTabs({ signal }) returns the authenticated
   tabs in UI order with targetId, title and url. Supply inspector(pageId => tabId)
   if tab IDs differ from page IDs.
 - client.snapshot(pageId, { signal }) uses Mana's authenticated Page API client.

@@ -10,10 +10,11 @@ export function mount(root, host, session) {
   observed.client = session.wrap(host.client)
   observed.dispatch = (action, signal) => session.observe(action, () => host.dispatch(action, signal), true)
   const reset = mountRoutines(panel, observed)
-  mountWorkspaces(panel, observed)
+  const disposeWorkspaces = mountWorkspaces(panel, observed)
   const unsubscribe = mountInspector(panel, session)
   root.append(panel)
   return () => {
+    disposeWorkspaces()
     unsubscribe()
     reset()
     panel.remove()

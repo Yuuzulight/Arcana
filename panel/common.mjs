@@ -15,7 +15,8 @@ export function web(value) {
 }
 
 export function library(storage, profile, kind, validate) {
-  const key = JSON.stringify(['arcana.v1', label(profile), kind])
+  check(typeof profile === 'string' && profile.length > 0)
+  const key = JSON.stringify(['arcana.v1', profile, kind])
   const read = () => new Map(JSON.parse(storage.getItem(key) ?? '[]')
     .map(([name, item]) => [label(name), validate(item)]))
   const write = items => storage.setItem(key, JSON.stringify([...items]))
@@ -62,14 +63,15 @@ export function element(tag, text = '') {
   return node
 }
 
-export function button(text, handler, status) {
+export function button(text, handler, status, live = () => true) {
   const node = element('button', text)
   node.type = 'button'
   node.onclick = async () => {
+    if (!live()) return
     node.disabled = true
     try { await handler() }
-    catch { status.textContent = 'Operation failed. Check the name and definition.' }
-    finally { node.disabled = false }
+    catch { if (live()) status.textContent = 'Operation failed. Check the name and definition.' }
+    finally { if (live()) node.disabled = false }
   }
   return node
 }
