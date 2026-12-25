@@ -25,3 +25,7 @@ The [Arcana 1.0.0 release](https://github.com/Yuuzulight/Arcana/releases/tag/v1.
 On 2026-11-30, CI at Arcana `a24262e7aeae85470de10aa937e08a4a55c997c2` passed all 16 required native Folio tests with zero skips, 34 runtime tests, and two shutdown tests. It built and smoke-tested the Windows package with Folio `19dd4a139d66a704d4afc5f4bb259166ab04a496`. [Qualification run](https://github.com/Yuuzulight/Arcana/actions/runs/46367750064)
 
 The native frame test observes changing PNG images from page timers without screenshot polling. Mana package verification is tracked in [#38](https://github.com/Yuuzulight/Arcana/issues/38). See [compatibility](docs/m2-parity.md) for the website gate.
+
+## License
+
+Arcana is available under the [Mashiron License, Version 1.0 (Mashiron-1.0)](LICENSE). You may use Arcana in commercial projects subject to the license terms, including attribution and restrictions on third-party AI training. See [NOTICE](NOTICE) for attribution and third-party component licenses.
