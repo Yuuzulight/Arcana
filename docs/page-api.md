@@ -1,6 +1,6 @@
 # Arcana page API v1
 
-The page API is the engine-neutral boundary for Mana. The current .NET API is the reference implementation; the loopback transport described here is the wire form that the direct Mana client will use.
+Mana uses this loopback contract to control Arcana pages. This document follows the current source tree.
 
 ## Version and transport
 
@@ -10,7 +10,7 @@ The page API is the engine-neutral boundary for Mana. The current .NET API is th
 - Requests with a non-empty `Origin` are accepted only when the origin is loopback (`http://127.0.0.1`, `http://localhost`, or an explicitly configured loopback port). Foreign origins receive `403` before a page operation runs.
 - JSON uses UTF-8. Unknown request fields are ignored; unknown operation names and malformed required fields return `400`.
 - `GET /v1/health` returns `{ "apiVersion": "v1", "engine": { ... } }` and does not create a browser page.
-- WebSocket events use `GET /v1/events`; each message is `{ "type": "event", "pageId": "...", "name": "...", "data": { ... } }`.
+- WebSocket events use `GET /v1/events?pageId={pageId}`; each message is `{ "type": "event", "pageId": "...", "name": "...", "data": { ... } }`.
 - Pass `event=Page.screencastFrame` to receive only rendered frames. Folio retains at most two queued frames per filtered subscription and replaces the oldest queued frame when the client falls behind.
 
 ## Page lifecycle
@@ -40,8 +40,8 @@ Stable refs are scoped to a page and document. A navigation, document replacemen
 
 - `GET /v1/pages/{pageId}/cookies` and `PUT /v1/pages/{pageId}/cookies` expose cookie state.
 - `GET /v1/pages/{pageId}/storage` and `PUT /v1/pages/{pageId}/storage` expose origin-scoped storage state.
-- `POST /v1/pages/{pageId}/cdp` with `{ "method": "...", "parameters": { ... } }` is the explicit extension point for request interception, screencast control, and engine diagnostics; its response and events remain scoped to that page.
-- `GET /v1/pages/{pageId}/logs` returns bounded console and network diagnostics; live diagnostics are delivered on `/v1/events`.
+- `POST /v1/pages/{pageId}/cdp` with `{ "method": "...", "parameters": { ... } }` is backend-specific. Folio rejects raw CDP calls. Use the Page API and its event stream instead.
+- `GET /v1/pages/{pageId}/logs` returns bounded console and network diagnostics; live diagnostics are delivered on `/v1/events?pageId={pageId}`.
 - Upload, download, request interception, screencast, and manual input are event/API extensions. They must preserve the same token, origin, page identity, and redaction rules.
 
 ## Errors

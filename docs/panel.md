@@ -1,6 +1,6 @@
 ﻿# Arcana panel modules
 
-The Windows package includes panel/index.mjs. Mana integration remains pending.
+The Windows packaging script includes `panel/index.mjs`.
 Import the module in trusted desktop UI code. Never load it in a browsed origin.
 Create one inspector per browser session and call mount(container, host, session).
 Call the returned disposer on unmount. Keep the same inspector on reconnect,
