@@ -9,6 +9,7 @@ import os from 'node:os';
 import path from 'node:path';
 import readline from 'node:readline';
 import net from 'node:net';
+import vm from 'node:vm';
 import { fileURLToPath } from 'node:url';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -72,7 +73,7 @@ async function startApi(extraArgs = [], extraEnv = {}) {
 }
 
 // Minimal RFC 6455 test client over node:net
-function connectWs(endpoint, pathAndQuery, token) {
+function connectWs(endpoint, pathAndQuery, token, extraHeaders = {}) {
   const u = new URL(endpoint);
   return new Promise((resolve, reject) => {
     const sock = net.createConnection({ host: u.hostname, port: Number(u.port) });
@@ -116,10 +117,11 @@ function connectWs(endpoint, pathAndQuery, token) {
     }
 
     sock.on('connect', () => {
-      sock.write(
-        `GET ${pathAndQuery} HTTP/1.1\r\nHost: ${u.host}\r\nAuthorization: Bearer ${token}\r\n` +
-        `Upgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: ${key}\r\nSec-WebSocket-Version: 13\r\n\r\n`
-      );
+      const lines = [`GET ${pathAndQuery} HTTP/1.1`, `Host: ${u.host}`];
+      if (token !== null) lines.push(`Authorization: Bearer ${token}`);
+      for (const [k, v] of Object.entries(extraHeaders)) lines.push(`${k}: ${v}`);
+      lines.push('Upgrade: websocket', 'Connection: Upgrade', `Sec-WebSocket-Key: ${key}`, 'Sec-WebSocket-Version: 13', '', '');
+      sock.write(lines.join('\r\n'));
     });
     sock.on('data', (chunk) => {
       buf = Buffer.concat([buf, chunk]);
@@ -136,6 +138,7 @@ function connectWs(endpoint, pathAndQuery, token) {
         assert.ok(hdr.includes(`Sec-WebSocket-Accept: ${expectedAccept}`), 'Bad Sec-WebSocket-Accept');
         upgraded = true;
         resolve({
+          upgradeHeaders: hdr,
           nextMessage: (ms = 5000) => {
             if (messages.length) return Promise.resolve(messages.shift());
             return new Promise((res, rej) => {
@@ -150,11 +153,15 @@ function connectWs(endpoint, pathAndQuery, token) {
               closeWaiters.push((c) => { clearTimeout(t); res(c); });
             });
           },
-          sendClose: () => {
+          sendClose: (halfClose = false) => {
             const mask = crypto.randomBytes(4);
-            const pay = Buffer.from([0x03, 0xe8]);
-            const masked = Buffer.from([pay[0] ^ mask[0], pay[1] ^ mask[1]]);
-            sock.write(Buffer.concat([Buffer.from([0x88, 0x82]), mask, masked]));
+            const reasonBuf = Buffer.from('client done', 'utf8');
+            const pay = Buffer.concat([Buffer.from([0x03, 0xe8]), reasonBuf]);
+            const masked = Buffer.alloc(pay.length);
+            for (let i = 0; i < pay.length; i++) masked[i] = pay[i] ^ mask[i & 3];
+            const frame = Buffer.concat([Buffer.from([0x88, 0x80 | pay.length]), mask, masked]);
+            if (halfClose) sock.end(frame);
+            else sock.write(frame);
           },
           destroy: () => sock.destroy(),
         });
@@ -518,5 +525,141 @@ test('API: Broker exit cleanup (DELETE returns 204) and --arcana-parent-pid auto
   } finally {
     if (sleeper.exitCode === null && sleeper.signalCode === null) sleeper.kill('SIGKILL');
     if (arc.exitCode === null && arc.signalCode === null) arc.kill('SIGKILL');
+  }
+});
+
+test('CLI: panel prints loopback URL and auth instructions', () => {
+  const defOut = execFileSync(ARCANA_BIN, ['panel'], { encoding: 'utf8' });
+  assert.match(defOut, /http:\/\/127\.0\.0\.1:8765\/panel/);
+  assert.match(defOut, /Bearer token/);
+  assert.match(defOut, /#token=/);
+
+  const customOut = execFileSync(ARCANA_BIN, ['panel', '--port=9421'], { encoding: 'utf8' });
+  assert.match(customOut, /http:\/\/127\.0\.0\.1:9421\/panel/);
+  assert.match(customOut, /arcana api --port=9421/);
+
+  const zeroOut = execFileSync(ARCANA_BIN, ['panel', '--port=0'], { encoding: 'utf8' });
+  assert.match(zeroOut, /http:\/\/127\.0\.0\.1:<PORT>\/panel/);
+
+  let badPort = 0;
+  try { execFileSync(ARCANA_BIN, ['panel', '--port=99999'], { stdio: 'pipe' }); }
+  catch (e) { badPort = e.status; assert.match(e.stderr.toString(), /between 0 and 65535/); }
+  assert.equal(badPort, 1);
+});
+
+test('API: GET /panel serves zero-dependency control panel with no leaked token, valid JS, and WS subprotocol auth', async () => {
+  const sentinelToken = 'super-secret-panel-sentinel-token-987654';
+  const api = await startApi([`--token=${sentinelToken}`]);
+  try {
+    // Unauthenticated GET /panel succeeds with text/html & security headers
+    const res = await fetch(new URL('/panel', api.ready.endpoint));
+    assert.equal(res.status, 200);
+    assert.match(res.headers.get('content-type') || '', /^text\/html;\s*charset=utf-8/i);
+    assert.equal(res.headers.get('cache-control'), 'no-store');
+    assert.equal(res.headers.get('x-content-type-options'), 'nosniff');
+    assert.equal(res.headers.get('referrer-policy'), 'no-referrer');
+    assert.ok((res.headers.get('content-security-policy') || '').includes("frame-ancestors 'none'"));
+
+    const html = await res.text();
+    // MUST NEVER leak the server bearer token in unauthenticated HTML
+    assert.equal(html.includes(sentinelToken), false, 'Server token leaked inside GET /panel HTML');
+    assert.equal(html.includes(api.ready.token), false, 'Ready token leaked inside GET /panel HTML');
+
+    // Control parity checks
+    for (const marker of [
+      "data-theme='dark'", 'themeBtn', 'tabsBar', 'newTabBtn', 'backBtn', 'fwdBtn', 'reloadBtn',
+      'urlInput', 'shotImg', 'shotBtn', 'wsConnBtn', 'wsLog', 'Sec-WebSocket-Protocol',
+      'snapTree', 'snapBtn', 'Click', 'Fill', 'Select', 'wsSaveBtn', 'rtSaveBtn', 'localStorage',
+      'Export JSON', 'Import JSON', 'expPresetsBtn', 'impPresetsBtn', 'cdpMethod', 'cdpParams',
+      'cdpSendBtn', 'Page.getLayoutMetrics', 'Runtime.evaluate', 'inspList',
+    ]) {
+      assert.ok(html.includes(marker), `Missing panel control/marker: ${marker}`);
+    }
+
+    // Inline script compiles cleanly with zero syntax/escaping errors
+    const m = /<script>([\s\S]*?)<\/script>/.exec(html);
+    assert.ok(m, 'Missing inline <script> block');
+    new vm.Script(m[1], { filename: 'arcana-panel.inline.js' });
+
+    // Non-GET on /panel -> 405; foreign Origin -> 403
+    assert.equal((await fetch(new URL('/panel', api.ready.endpoint), { method: 'POST' })).status, 405);
+    assert.equal((await fetch(new URL('/panel', api.ready.endpoint), { headers: { Origin: 'https://evil.example' } })).status, 403);
+
+    // Regular HTTP endpoint still rejects subprotocol header without Authorization
+    assert.equal(
+      (await fetch(new URL('/v1/health', api.ready.endpoint), {
+        headers: { 'Sec-WebSocket-Protocol': `arcana-v1, arcana-bearer.${sentinelToken}` },
+      })).status,
+      401
+    );
+
+    // Browser WS subprotocol auth: valid token upgrades & echoes arcana-v1 (not token); wrong token fails 401
+    const { pageId } = await (await api.req('POST', '/v1/pages', { body: { url: 'about:blank' } })).json();
+    const badStatus = await new Promise((resolve, reject) => {
+      const u = new URL(`/v1/events?pageId=${pageId}`, api.ready.endpoint);
+      const r = http.request({
+        hostname: u.hostname,
+        port: u.port,
+        path: u.pathname + u.search,
+        method: 'GET',
+        headers: {
+          Upgrade: 'websocket',
+          Connection: 'Upgrade',
+          'Sec-WebSocket-Key': crypto.randomBytes(16).toString('base64'),
+          'Sec-WebSocket-Version': '13',
+          'Sec-WebSocket-Protocol': 'arcana-v1, arcana-bearer.wrong-token',
+        },
+      }, (resp) => { resp.resume(); resolve(resp.statusCode); });
+      r.on('error', reject);
+      r.end();
+    });
+    assert.equal(badStatus, 401);
+
+    const ws = await connectWs(api.ready.endpoint, `/v1/events?pageId=${pageId}`, null, {
+      'Sec-WebSocket-Protocol': `arcana-v1, arcana-bearer.${sentinelToken}`,
+    });
+    assert.match(ws.upgradeHeaders, /(?:^|\r\n)Sec-WebSocket-Protocol:\s*arcana-v1(?:\r\n|$)/i);
+    assert.equal(ws.upgradeHeaders.includes(sentinelToken), false);
+    ws.sendClose(true);
+    assert.equal(await ws.waitClose(3000), 1000);
+    ws.destroy();
+    assert.equal((await api.req('DELETE', `/v1/pages/${pageId}`)).status, 204);
+  } finally {
+    await api.stop();
+  }
+});
+
+test('API: WebSocket live console event streaming and clean close-frame acknowledgment', async () => {
+  const api = await startApi();
+  try {
+    const createdRes = await api.req('POST', '/v1/pages', { body: { url: 'about:blank' } });
+    assert.equal(createdRes.status, 201);
+    const { pageId } = await createdRes.json();
+
+    const ws = await connectWs(api.ready.endpoint, `/v1/events?pageId=${pageId}`, api.ready.token);
+    const evalRes = await api.req('POST', `/v1/pages/${pageId}/evaluate`, {
+      body: { expression: "console.log('event-stream-check')" },
+    });
+    assert.equal(evalRes.status, 200);
+
+    let matched = false;
+    for (let i = 0; i < 20; i++) {
+      const evt = JSON.parse(await ws.nextMessage(5000));
+      assert.equal(evt.pageId, pageId);
+      if (evt.name !== 'Runtime.consoleAPICalled') continue;
+      assert.equal(evt.data.args[0].value, 'event-stream-check');
+      matched = true;
+      break;
+    }
+    assert.ok(matched, 'Did not receive Runtime.consoleAPICalled event over WebSocket');
+
+    // Half-close (Close frame + TCP FIN, matching .NET CloseAsync/CloseOutputAsync) still receives 1000 Close ack
+    ws.sendClose(true);
+    assert.equal(await ws.waitClose(3000), 1000);
+    ws.destroy();
+
+    assert.equal((await api.req('DELETE', `/v1/pages/${pageId}`)).status, 204);
+  } finally {
+    await api.stop();
   }
 });

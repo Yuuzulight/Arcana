@@ -805,6 +805,19 @@ fn http_build_ws_upgrade_resp(accept_h: Int) -> Int {
   return out
 }
 
+//@needs heap
+fn http_build_ws_upgrade_resp_proto(accept_h: Int, proto_lit: Int) -> Int {
+  let b = buf_with_cap(240)
+  bp_lit(b, "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ")
+  buf_push_str(b, accept_h)
+  bp_lit(b, "\r\nSec-WebSocket-Protocol: ")
+  bp_lit(b, proto_lit)
+  bp_lit(b, "\r\n\r\n")
+  let out = buf_to_str(b)
+  buf_free(b)
+  return out
+}
+
 // --- RFC 6455 Server WebSocket Framing ---
 
 // Server-to-client frames are ALWAYS unmasked per RFC 6455 Section 5.1.

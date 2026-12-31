@@ -16,6 +16,10 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#if defined(_MSC_VER)
+#pragma comment(lib, "advapi32.lib")
+#pragma comment(lib, "shell32.lib")
+#endif
 #else
 #if defined(__APPLE__)
 #define _DARWIN_C_SOURCE
@@ -32,11 +36,15 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/resource.h>
 #include <sys/stat.h>
 #include <sys/types.h>
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
+#if defined(__linux__)
+#include <sys/prctl.h>
+#endif
 #endif
 
 /* ============================================================================
@@ -461,24 +469,53 @@ int32_t arc_proc_spawn(int32_t exe_h, int32_t argv_nul_h, int32_t env_add_nul_h)
         JOBOBJECT_EXTENDED_LIMIT_INFORMATION jeli;
         memset(&jeli, 0, sizeof(jeli));
         jeli.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
-        (void)SetInformationJobObject(job, JobObjectExtendedLimitInformation, &jeli, sizeof(jeli));
+        if (!SetInformationJobObject(job, JobObjectExtendedLimitInformation, &jeli, (DWORD)sizeof(jeli))) {
+            CloseHandle(job);
+            job = NULL;
+        }
+    }
+
+    HANDLE restr_tok = NULL;
+    HANDLE cur_tok = NULL;
+    if (OpenProcessToken(GetCurrentProcess(),
+            TOKEN_DUPLICATE | TOKEN_QUERY | TOKEN_ASSIGN_PRIMARY | TOKEN_ADJUST_DEFAULT,
+            &cur_tok)) {
+        if (!CreateRestrictedToken(cur_tok, DISABLE_MAX_PRIVILEGE,
+                0, NULL, 0, NULL, 0, NULL, &restr_tok)) {
+            restr_tok = NULL;
+        }
+        CloseHandle(cur_tok);
     }
 
     STARTUPINFOA si;
     PROCESS_INFORMATION pi;
     memset(&si, 0, sizeof(si));
     memset(&pi, 0, sizeof(pi));
-    si.cb = sizeof(si);
+    si.cb = (DWORD)sizeof(si);
     si.dwFlags = STARTF_USESTDHANDLES;
     si.hStdInput = in_r;
     si.hStdOutput = out_w;
     si.hStdError = err_w;
 
     BOOL created = FALSE;
-    if (ok && env_block) {
+    if (ok && env_block && restr_tok) {
+        created = CreateProcessAsUserA(restr_tok, NULL, cmdline, NULL, NULL, TRUE,
+            CREATE_NO_WINDOW | CREATE_SUSPENDED, env_block, NULL, &si, &pi);
+        if (!created) {
+            memset(&si, 0, sizeof(si));
+            memset(&pi, 0, sizeof(pi));
+            si.cb = (DWORD)sizeof(si);
+            si.dwFlags = STARTF_USESTDHANDLES;
+            si.hStdInput = in_r;
+            si.hStdOutput = out_w;
+            si.hStdError = err_w;
+        }
+    }
+    if (!created && ok && env_block) {
         created = CreateProcessA(NULL, cmdline, NULL, NULL, TRUE,
             CREATE_NO_WINDOW | CREATE_SUSPENDED, env_block, NULL, &si, &pi);
     }
+    if (restr_tok) CloseHandle(restr_tok);
     CloseHandle(in_r); CloseHandle(out_w); CloseHandle(err_w);
     free(cmdline); free(env_block); free(exe);
     arc_strlist_free(&args); arc_strlist_free(&envs);
@@ -489,7 +526,10 @@ int32_t arc_proc_spawn(int32_t exe_h, int32_t argv_nul_h, int32_t env_add_nul_h)
         slot->used = 0;
         return -1;
     }
-    if (job) (void)AssignProcessToJobObject(job, pi.hProcess);
+    if (job && !AssignProcessToJobObject(job, pi.hProcess)) {
+        CloseHandle(job);
+        job = NULL;
+    }
     ResumeThread(pi.hThread);
     CloseHandle(pi.hThread);
 
@@ -834,6 +874,7 @@ int32_t arc_proc_spawn(int32_t exe_h, int32_t argv_nul_h, int32_t env_add_nul_h)
     for (size_t i = 0; i < args.count; i++) argv[i + 1U] = args.items[i];
     argv[args.count + 1U] = NULL;
 
+    pid_t parent_pid = getpid();
     pid_t pid = fork();
     if (pid < 0) {
         free(argv);
@@ -846,6 +887,20 @@ int32_t arc_proc_spawn(int32_t exe_h, int32_t argv_nul_h, int32_t env_add_nul_h)
     }
     if (pid == 0) {
         (void)setsid();
+#if defined(__linux__)
+        if (prctl(PR_SET_PDEATHSIG, SIGKILL, 0, 0, 0) != 0 || getppid() != parent_pid) {
+            _exit(126);
+        }
+        (void)prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0);
+#else
+        (void)parent_pid;
+#endif
+        struct rlimit rl_nofile;
+        if (getrlimit(RLIMIT_NOFILE, &rl_nofile) == 0) {
+            if (rl_nofile.rlim_cur > 1024U) rl_nofile.rlim_cur = 1024U;
+            if (rl_nofile.rlim_max > 1024U) rl_nofile.rlim_max = 1024U;
+            (void)setrlimit(RLIMIT_NOFILE, &rl_nofile);
+        }
         (void)signal(SIGPIPE, SIG_DFL);
         (void)dup2(p_in[0], STDIN_FILENO);
         (void)dup2(p_out[1], STDOUT_FILENO);

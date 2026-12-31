@@ -9,5 +9,6 @@ lib src/json_raw.runelle
 lib src/policy.runelle
 lib src/http_ws.runelle
 lib src/broker.runelle
+lib src/panel.runelle
 lib src/server.runelle
 test tests/unit_test.runelle

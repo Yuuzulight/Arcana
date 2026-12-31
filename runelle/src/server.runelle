@@ -446,7 +446,7 @@ fn srv_handle_delete_page(srv: Int, conn: Int, page: Int) -> Int {
 }
 
 //@needs heap
-fn srv_handle_ws_upgrade(srv: Int, conn: Int, req: Int) -> Int {
+fn srv_handle_ws_upgrade(srv: Int, conn: Int, req: Int, use_proto: Int) -> Int {
   let query = r4_get32(req, 3)
   let page_id = http_query_get(query, "pageId")
   if page_id <= 0 {
@@ -470,7 +470,11 @@ fn srv_handle_ws_upgrade(srv: Int, conn: Int, req: Int) -> Int {
     return conn_send_err(conn, 400, "invalid_request", "Missing Sec-WebSocket-Key header.")
   }
   let accept = ws_server_accept(ws_key)
-  let upg = http_build_ws_upgrade_resp(accept)
+  let upg = if use_proto != 0 {
+    http_build_ws_upgrade_resp_proto(accept, "arcana-v1")
+  } else {
+    http_build_ws_upgrade_resp(accept)
+  }
   r4_free(accept)
   conn_queue_bytes(conn, upg)
   r4_free(upg)
@@ -880,25 +884,78 @@ fn srv_dispatch_page_post(srv: Int, conn: Int, page: Int, oper: Int, doc: Int) -
   return conn_send_err(conn, 404, "not_found", "The page operation was not found.")
 }
 
+// Check comma-separated Sec-WebSocket-Protocol header for `arcana-bearer.<token>` matching expected_tok_h.
+//@needs heap
+fn srv_ws_subproto_auth_ok(hdr_h: Int, expected_tok_h: Int) -> Int {
+  if hdr_h <= 0 || expected_tok_h <= 0 { return 0 }
+  let n = r4_len(hdr_h)
+  let mut i = 0
+  let mut matched = 0
+  let mut has_v1 = 0
+  while i < n {
+    let st = i
+    while i < n && r4_get8(hdr_h, i) != 44 { i = i + 1 }
+    let raw_item = str_slice(hdr_h, st, i)
+    let item = s_trim(raw_item)
+    r4_free(raw_item)
+    if s_eq_lit(item, "arcana-v1") != 0 {
+      has_v1 = 1
+    } else if s_starts_lit(item, "arcana-bearer.") != 0 {
+      let tok = str_slice(item, 14, r4_len(item))
+      let pb = buf_with_cap(r4_len(tok) + 8)
+      bp_lit(pb, "Bearer ")
+      buf_push_str(pb, tok)
+      let synth = buf_to_str(pb)
+      buf_free(pb)
+      r4_free(tok)
+      if arc_check_bearer(expected_tok_h, synth) != 0 {
+        matched = 1
+      }
+      r4_free(synth)
+    }
+    r4_free(item)
+    i = i + 1
+  }
+  if matched != 0 && has_v1 != 0 { return 2 }
+  return matched
+}
+
 //@needs clock, env, fs, heap, proc
 fn srv_route_request(srv: Int, conn: Int, req: Int) -> Int {
-  let opts = r4_get32(srv, 3)
-  let token = r4_get32(opts, 6)
-  let auth = http_req_header(req, "authorization")
-  if arc_check_bearer(token, auth) == 0 {
-    return conn_send_err(conn, 401, "unauthorized", "A valid bearer token is required.")
-  }
   let origin = http_req_header(req, "origin")
   if arc_check_origin(origin) == 0 {
     return conn_send_err(conn, 403, "origin_forbidden", "The request origin is not loopback.")
   }
+  let method = r4_get32(req, 0)
+  let path = r4_get32(req, 2)
+  if s_eq_lit(path, "/panel") != 0 {
+    if s_eq_lit(method, "GET") == 0 {
+      return conn_send_err(conn, 405, "method_not_allowed", "The method is not supported for /panel.")
+    }
+    let resp = panel_build_http_resp()
+    return conn_send_resp(conn, resp)
+  }
+  let opts = r4_get32(srv, 3)
+  let token = r4_get32(opts, 6)
+  let auth = http_req_header(req, "authorization")
+  let mut authed = arc_check_bearer(token, auth)
+  let mut ws_use_proto = 0
+  if authed == 0 && r4_get32(req, 8) != 0 && s_eq_lit(path, "/v1/events") != 0 {
+    let sp = http_req_header(req, "sec-websocket-protocol")
+    let sp_res = srv_ws_subproto_auth_ok(sp, token)
+    if sp_res > 0 {
+      authed = 1
+      if sp_res == 2 { ws_use_proto = 1 }
+    }
+  }
+  if authed == 0 {
+    return conn_send_err(conn, 401, "unauthorized", "A valid bearer token is required.")
+  }
   if r4_get32(req, 9) == 2 {
     return conn_send_err(conn, 400, "invalid_request", "request body is too large.")
   }
-  let method = r4_get32(req, 0)
-  let path = r4_get32(req, 2)
   if r4_get32(req, 8) != 0 && s_eq_lit(path, "/v1/events") != 0 {
-    return srv_handle_ws_upgrade(srv, conn, req)
+    return srv_handle_ws_upgrade(srv, conn, req, ws_use_proto)
   }
   if s_eq_lit(method, "GET") != 0 && s_eq_lit(path, "/v1/health") != 0 {
     return srv_handle_health(srv, conn)
@@ -1845,12 +1902,12 @@ fn srv_process_conn_rx(srv: Int, conn: Int) -> Int {
   let rx = r4_get32(conn, 2)
   let tmp = r4_alloc(16384)
   let mut iter = 0
+  let mut saw_eof = 0
   while iter < 16 {
     let n = ev_read(fd, tmp, 0, 16384)
     if n == 0 {
-      r4_free(tmp)
-      r4_set32(conn, 1, CONN_DEAD)
-      return -1
+      saw_eof = 1
+      break
     }
     if n == -1 { break }
     if n < -1 {
@@ -1867,7 +1924,13 @@ fn srv_process_conn_rx(srv: Int, conn: Int) -> Int {
   if kind == CONN_HTTP_READ {
     // Use generous 8 MiB limit for actions; POST /v1/pages enforces 2 MiB below!
     let req = http_try_parse_req(rx, MAX_ACTION_BODY_BYTES)
-    if req == 0 { return 0 }
+    if req == 0 {
+      if saw_eof != 0 {
+        r4_set32(conn, 1, CONN_DEAD)
+        return -1
+      }
+      return 0
+    }
     if req < 0 {
       return conn_send_err(conn, 400, "invalid_request", "Malformed HTTP request.")
     }
@@ -1909,6 +1972,15 @@ fn srv_process_conn_rx(srv: Int, conn: Int) -> Int {
       }
       ws_frame_free(f)
     }
+    if saw_eof != 0 && r4_get32(conn, 10) == 0 {
+      r4_set32(conn, 1, CONN_DEAD)
+      return -1
+    }
+    return 0
+  }
+  if saw_eof != 0 && r4_get32(conn, 1) != CONN_HTTP_OP && buf_len(r4_get32(conn, 3)) <= r4_get32(conn, 4) {
+    r4_set32(conn, 1, CONN_DEAD)
+    return -1
   }
   return 0
 }

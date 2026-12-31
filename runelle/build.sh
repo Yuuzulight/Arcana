@@ -44,6 +44,7 @@ APP_LIBS=(
   "$ROOT/src/policy.runelle"
   "$ROOT/src/http_ws.runelle"
   "$ROOT/src/broker.runelle"
+  "$ROOT/src/panel.runelle"
   "$ROOT/src/server.runelle"
 )
 
