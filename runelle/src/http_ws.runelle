@@ -1,0 +1,924 @@
+// Arcana Runelle 1.1.0: Base64, SHA-1, HTTP/1.1 Server Parser/Builder & RFC 6455 WebSocket Server
+module http_ws
+
+extern fn r4_alloc(bytes: Int) -> Int
+extern fn r4_free(h: Int) -> Int
+extern fn r4_len(h: Int) -> Int
+extern fn r4_get8(h: Int, idx: Int) -> Int
+extern fn r4_set8(h: Int, idx: Int, v: Int) -> Int
+extern fn r4_get32(h: Int, idx: Int) -> Int
+extern fn r4_set32(h: Int, idx: Int, v: Int) -> Int
+extern fn r4_copy(dst: Int, dst_off: Int, src: Int, src_off: Int, n: Int) -> Int
+
+export const WS_OP_CONT: Int = 0
+export const WS_OP_TEXT: Int = 1
+export const WS_OP_BIN: Int = 2
+export const WS_OP_CLOSE: Int = 8
+export const WS_OP_PING: Int = 9
+export const WS_OP_PONG: Int = 10
+
+// --- Overflow-Free 32-bit Unsigned Helpers for SHA-1 ---
+
+//@needs heap
+fn hw_u32_add(a: Int, b: Int) -> Int {
+  let lo = (a & 65535) + (b & 65535)
+  let carry = shr(lo, 16)
+  let hi = (shr(a, 16) + shr(b, 16) + carry) & 65535
+  return (hi << 16) | (lo & 65535)
+}
+
+//@needs heap
+fn hw_u32_rotl(x: Int, n: Int) -> Int {
+  return (x << n) | shr(x, 32 - n)
+}
+
+//@needs heap
+fn hw_sha1_compress(src_h: Int, src_off: Int, st_h: Int, w_h: Int) -> Int {
+  let mut i = 0
+  while i < 16 {
+    let off = src_off + i * 4
+    let b0 = r4_get8(src_h, off)
+    let b1 = r4_get8(src_h, off + 1)
+    let b2 = r4_get8(src_h, off + 2)
+    let b3 = r4_get8(src_h, off + 3)
+    r4_set32(w_h, i, (b0 << 24) | (b1 << 16) | (b2 << 8) | b3)
+    i = i + 1
+  }
+  while i < 80 {
+    let x = r4_get32(w_h, i - 3) ^ r4_get32(w_h, i - 8) ^ r4_get32(w_h, i - 14) ^ r4_get32(w_h, i - 16)
+    r4_set32(w_h, i, hw_u32_rotl(x, 1))
+    i = i + 1
+  }
+  let mut a = r4_get32(st_h, 0)
+  let mut b = r4_get32(st_h, 1)
+  let mut c = r4_get32(st_h, 2)
+  let mut d = r4_get32(st_h, 3)
+  let mut e = r4_get32(st_h, 4)
+  i = 0
+  while i < 80 {
+    let mut f = 0
+    let mut k = 0
+    if i < 20 {
+      f = (b & c) | ((~b) & d)
+      k = 0x5a827999
+    } else if i < 40 {
+      f = b ^ c ^ d
+      k = 0x6ed9eba1
+    } else if i < 60 {
+      f = (b & c) | (b & d) | (c & d)
+      k = 0x8f1bbcdc
+    } else {
+      f = b ^ c ^ d
+      k = 0xca62c1d6
+    }
+    let tmp = hw_u32_add(hw_u32_add(hw_u32_rotl(a, 5), f), hw_u32_add(hw_u32_add(e, k), r4_get32(w_h, i)))
+    e = d
+    d = c
+    c = hw_u32_rotl(b, 30)
+    b = a
+    a = tmp
+    i = i + 1
+  }
+  r4_set32(st_h, 0, hw_u32_add(r4_get32(st_h, 0), a))
+  r4_set32(st_h, 1, hw_u32_add(r4_get32(st_h, 1), b))
+  r4_set32(st_h, 2, hw_u32_add(r4_get32(st_h, 2), c))
+  r4_set32(st_h, 3, hw_u32_add(r4_get32(st_h, 3), d))
+  r4_set32(st_h, 4, hw_u32_add(r4_get32(st_h, 4), e))
+  return 0
+}
+
+// Compute 20-byte SHA-1 digest (used exclusively for RFC 6455 Sec-WebSocket-Accept).
+//@needs heap
+fn hw_sha1_bytes(str_h: Int) -> Int {
+  let n = r4_len(str_h)
+  let st = r4_alloc(20)
+  r4_set32(st, 0, 0x67452301)
+  r4_set32(st, 1, 0xefcdab89)
+  r4_set32(st, 2, 0x98badcfe)
+  r4_set32(st, 3, 0x10325476)
+  r4_set32(st, 4, 0xc3d2e1f0)
+  let w = r4_alloc(320)
+  let blk = r4_alloc(64)
+  let full_blocks = n / 64
+  let rem = n % 64
+  let mut bi = 0
+  while bi < full_blocks {
+    hw_sha1_compress(str_h, bi * 64, st, w)
+    bi = bi + 1
+  }
+  if rem > 0 { r4_copy(blk, 0, str_h, full_blocks * 64, rem) }
+  r4_set8(blk, rem, 0x80)
+  if rem >= 56 {
+    hw_sha1_compress(blk, 0, st, w)
+    let mut z = 0
+    while z < 64 { r4_set8(blk, z, 0) z = z + 1 }
+  }
+  let bit_hi = shr(n, 29)
+  let bit_lo = n << 3
+  r4_set8(blk, 56, shr(bit_hi, 24) & 255)
+  r4_set8(blk, 57, shr(bit_hi, 16) & 255)
+  r4_set8(blk, 58, shr(bit_hi, 8) & 255)
+  r4_set8(blk, 59, bit_hi & 255)
+  r4_set8(blk, 60, shr(bit_lo, 24) & 255)
+  r4_set8(blk, 61, shr(bit_lo, 16) & 255)
+  r4_set8(blk, 62, shr(bit_lo, 8) & 255)
+  r4_set8(blk, 63, bit_lo & 255)
+  hw_sha1_compress(blk, 0, st, w)
+  let out = r4_alloc(20)
+  let mut i = 0
+  while i < 5 {
+    let word = r4_get32(st, i)
+    r4_set8(out, i * 4 + 0, shr(word, 24) & 255)
+    r4_set8(out, i * 4 + 1, shr(word, 16) & 255)
+    r4_set8(out, i * 4 + 2, shr(word, 8) & 255)
+    r4_set8(out, i * 4 + 3, word & 255)
+    i = i + 1
+  }
+  r4_free(blk)
+  r4_free(w)
+  r4_free(st)
+  return out
+}
+
+// --- RFC 4648 Base64 Encode & Decode ---
+
+//@needs heap
+fn hw_b64_ch(v: Int) -> Int {
+  if v < 26 { return 65 + v }
+  if v < 52 { return 97 + (v - 26) }
+  if v < 62 { return 48 + (v - 52) }
+  if v == 62 { return 43 }
+  return 47
+}
+
+//@needs heap
+fn hw_b64_val(c: Int) -> Int {
+  if c >= 65 && c <= 90 { return c - 65 }
+  if c >= 97 && c <= 122 { return c - 71 }
+  if c >= 48 && c <= 57 { return c + 4 }
+  if c == 43 { return 62 }
+  if c == 47 { return 63 }
+  return -1
+}
+
+//@needs heap
+fn arc_b64_encode(data_h: Int) -> Int {
+  let n = r4_len(data_h)
+  let out_len = ((n + 2) / 3) * 4
+  let out = r4_alloc(out_len)
+  let mut i = 0
+  let mut o = 0
+  while i + 3 <= n {
+    let b0 = r4_get8(data_h, i)
+    let b1 = r4_get8(data_h, i + 1)
+    let b2 = r4_get8(data_h, i + 2)
+    let v = (b0 << 16) | (b1 << 8) | b2
+    r4_set8(out, o + 0, hw_b64_ch(shr(v, 18) & 63))
+    r4_set8(out, o + 1, hw_b64_ch(shr(v, 12) & 63))
+    r4_set8(out, o + 2, hw_b64_ch(shr(v, 6) & 63))
+    r4_set8(out, o + 3, hw_b64_ch(v & 63))
+    i = i + 3
+    o = o + 4
+  }
+  let rem = n - i
+  if rem == 1 {
+    let b0 = r4_get8(data_h, i)
+    r4_set8(out, o + 0, hw_b64_ch(shr(b0, 2) & 63))
+    r4_set8(out, o + 1, hw_b64_ch((b0 & 3) << 4))
+    r4_set8(out, o + 2, 61)
+    r4_set8(out, o + 3, 61)
+  } else if rem == 2 {
+    let b0 = r4_get8(data_h, i)
+    let b1 = r4_get8(data_h, i + 1)
+    let v = (b0 << 8) | b1
+    r4_set8(out, o + 0, hw_b64_ch(shr(v, 10) & 63))
+    r4_set8(out, o + 1, hw_b64_ch(shr(v, 4) & 63))
+    r4_set8(out, o + 2, hw_b64_ch((v & 15) << 2))
+    r4_set8(out, o + 3, 61)
+  }
+  return out
+}
+
+// Strict RFC 4648 Base64 decode (ignoring ASCII whitespace). Returns byte handle or -1 on error.
+//@needs heap
+fn arc_b64_decode(s_h: Int) -> Int {
+  let n = r4_len(s_h)
+  if n == 0 { return r4_alloc(0) }
+  // Fast pre-pass: compute max decoded size and validate non-ws length
+  let clean = r4_alloc(n)
+  let mut cl = 0
+  let mut i = 0
+  while i < n {
+    let c = r4_get8(s_h, i)
+    if c != 32 && c != 9 && c != 10 && c != 13 {
+      r4_set8(clean, cl, c)
+      cl = cl + 1
+    }
+    i = i + 1
+  }
+  if cl == 0 {
+    r4_free(clean)
+    return r4_alloc(0)
+  }
+  if (cl & 3) != 0 {
+    r4_free(clean)
+    return -1
+  }
+  let mut pad = 0
+  if r4_get8(clean, cl - 1) == 61 { pad = pad + 1 }
+  if r4_get8(clean, cl - 2) == 61 { pad = pad + 1 }
+  let out_len = (cl / 4) * 3 - pad
+  let out = r4_alloc(out_len)
+  let mut o = 0
+  i = 0
+  while i < cl {
+    let c0 = r4_get8(clean, i)
+    let c1 = r4_get8(clean, i + 1)
+    let c2 = r4_get8(clean, i + 2)
+    let c3 = r4_get8(clean, i + 3)
+    let v0 = hw_b64_val(c0)
+    let v1 = hw_b64_val(c1)
+    if v0 < 0 || v1 < 0 {
+      r4_free(clean)
+      r4_free(out)
+      return -1
+    }
+    let last_blk = if i + 4 == cl { 1 } else { 0 }
+    if c2 == 61 {
+      if last_blk == 0 || c3 != 61 {
+        r4_free(clean)
+        r4_free(out)
+        return -1
+      }
+      r4_set8(out, o, ((v0 << 2) | shr(v1, 4)) & 255)
+      o = o + 1
+    } else if c3 == 61 {
+      if last_blk == 0 {
+        r4_free(clean)
+        r4_free(out)
+        return -1
+      }
+      let v2 = hw_b64_val(c2)
+      if v2 < 0 {
+        r4_free(clean)
+        r4_free(out)
+        return -1
+      }
+      r4_set8(out, o, ((v0 << 2) | shr(v1, 4)) & 255)
+      r4_set8(out, o + 1, ((v1 << 4) | shr(v2, 2)) & 255)
+      o = o + 2
+    } else {
+      let v2 = hw_b64_val(c2)
+      let v3 = hw_b64_val(c3)
+      if v2 < 0 || v3 < 0 {
+        r4_free(clean)
+        r4_free(out)
+        return -1
+      }
+      r4_set8(out, o, ((v0 << 2) | shr(v1, 4)) & 255)
+      r4_set8(out, o + 1, ((v1 << 4) | shr(v2, 2)) & 255)
+      r4_set8(out, o + 2, ((v2 << 6) | v3) & 255)
+      o = o + 3
+    }
+    i = i + 4
+  }
+  r4_free(clean)
+  return out
+}
+
+// Compute RFC 6455 Sec-WebSocket-Accept = base64(sha1(key + GUID)).
+//@needs heap
+fn ws_server_accept(key_h: Int) -> Int {
+  let guid = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+  let combined = str_concat(key_h, guid)
+  r4_free(guid)
+  let digest = hw_sha1_bytes(combined)
+  r4_free(combined)
+  let acc = arc_b64_encode(digest)
+  r4_free(digest)
+  return acc
+}
+
+// --- PNG Magic Check ---
+//@needs heap
+fn arc_is_png_bytes(bytes_h: Int) -> Int {
+  if bytes_h <= 0 || r4_len(bytes_h) < 8 { return 0 }
+  if r4_get8(bytes_h, 0) != 137 { return 0 }
+  if r4_get8(bytes_h, 1) != 80 { return 0 }
+  if r4_get8(bytes_h, 2) != 78 { return 0 }
+  if r4_get8(bytes_h, 3) != 71 { return 0 }
+  if r4_get8(bytes_h, 4) != 13 { return 0 }
+  if r4_get8(bytes_h, 5) != 10 { return 0 }
+  if r4_get8(bytes_h, 6) != 26 { return 0 }
+  if r4_get8(bytes_h, 7) != 10 { return 0 }
+  return 1
+}
+
+// --- URL Percent-Decode & Query Lookup ---
+
+//@needs heap
+fn hw_hex_digit(c: Int) -> Int {
+  if c >= 48 && c <= 57 { return c - 48 }
+  if c >= 97 && c <= 102 { return c - 87 }
+  if c >= 65 && c <= 70 { return c - 55 }
+  return -1
+}
+
+//@needs heap
+fn hw_url_decode(src: Int, start: Int, end: Int) -> Int {
+  let b = buf_with_cap(end - start + 1)
+  let mut i = start
+  while i < end {
+    let c = r4_get8(src, i)
+    if c == 43 {
+      buf_push_byte(b, 32)
+      i = i + 1
+    } else if c == 37 && i + 2 < end {
+      let h0 = hw_hex_digit(r4_get8(src, i + 1))
+      let h1 = hw_hex_digit(r4_get8(src, i + 2))
+      if h0 >= 0 && h1 >= 0 {
+        buf_push_byte(b, (h0 << 4) | h1)
+        i = i + 3
+      } else {
+        buf_push_byte(b, c)
+        i = i + 1
+      }
+    } else {
+      buf_push_byte(b, c)
+      i = i + 1
+    }
+  }
+  let out = buf_to_str(b)
+  buf_free(b)
+  return out
+}
+
+// Returns owned decoded value handle for query parameter, or -1 if absent. Frees key_lit.
+//@needs heap
+fn http_query_get(query_h: Int, key_lit: Int) -> Int {
+  if query_h <= 0 || r4_len(query_h) == 0 {
+    r4_free(key_lit)
+    return -1
+  }
+  let n = r4_len(query_h)
+  let mut i = 0
+  while i < n {
+    let st = i
+    while i < n && r4_get8(query_h, i) != 38 { i = i + 1 }
+    let end = i
+    let mut eq = -1
+    let mut k = st
+    while k < end {
+      if r4_get8(query_h, k) == 61 { eq = k break }
+      k = k + 1
+    }
+    if eq >= 0 {
+      let kstr = hw_url_decode(query_h, st, eq)
+      if str_eq(kstr, key_lit) != 0 {
+        r4_free(kstr)
+        r4_free(key_lit)
+        return hw_url_decode(query_h, eq + 1, end)
+      }
+      r4_free(kstr)
+    }
+    i = end + 1
+  }
+  r4_free(key_lit)
+  return -1
+}
+
+// --- HTTP/1.1 Request Struct & Parser ---
+// Layout (40 bytes = 10 i32s):
+//   [0]=method_h, [1]=target_h, [2]=path_h, [3]=query_h,
+//   [4]=hdr_keys_vec, [5]=hdr_vals_vec, [6]=body_h,
+//   [7]=consumed, [8]=is_ws, [9]=err_kind (0=ok, 1=bad_req, 2=body_too_large)
+
+//@needs heap
+fn http_req_free(req: Int) -> Int {
+  if req <= 0 { return 0 }
+  let m = r4_get32(req, 0)
+  let t = r4_get32(req, 1)
+  let p = r4_get32(req, 2)
+  let q = r4_get32(req, 3)
+  let hk = r4_get32(req, 4)
+  let hv = r4_get32(req, 5)
+  let b = r4_get32(req, 6)
+  if m > 0 { r4_free(m) }
+  if t > 0 { r4_free(t) }
+  if p > 0 { r4_free(p) }
+  if q > 0 { r4_free(q) }
+  if hk > 0 {
+    let mut i = 0
+    while i < vec_len(hk) { r4_free(vec_get(hk, i)) i = i + 1 }
+    vec_free(hk)
+  }
+  if hv > 0 {
+    let mut i = 0
+    while i < vec_len(hv) { r4_free(vec_get(hv, i)) i = i + 1 }
+    vec_free(hv)
+  }
+  if b > 0 { r4_free(b) }
+  return r4_free(req)
+}
+
+// Returns borrowed header value handle (or 0 if absent). Frees name_lit.
+//@needs heap
+fn http_req_header(req: Int, name_lit: Int) -> Int {
+  let hk = r4_get32(req, 4)
+  let hv = r4_get32(req, 5)
+  if hk <= 0 {
+    r4_free(name_lit)
+    return 0
+  }
+  let n = vec_len(hk)
+  let mut i = 0
+  while i < n {
+    if s_eq_ci(vec_get(hk, i), name_lit) != 0 {
+      r4_free(name_lit)
+      return vec_get(hv, i)
+    }
+    i = i + 1
+  }
+  r4_free(name_lit)
+  return 0
+}
+
+//@needs heap
+fn hw_find_crlf2_buf(b: Int) -> Int {
+  let n = buf_len(b)
+  let data = r4_get32(b, 0)
+  let mut i = 0
+  while i + 3 < n {
+    if r4_get8(data, i) == 13 && r4_get8(data, i + 1) == 10 && r4_get8(data, i + 2) == 13 && r4_get8(data, i + 3) == 10 {
+      return i
+    }
+    i = i + 1
+  }
+  return -1
+}
+
+// Decode chunked transfer-encoding body starting at `body_start` in `data[0..total)`.
+// Returns: 0=incomplete, -1=bad chunk syntax, -2=exceeds max_body, or positive handle [out_body_h, consumed_total].
+//@needs heap
+fn hw_decode_chunked(data: Int, body_start: Int, total: Int, max_body: Int) -> Int {
+  let out = buf_new()
+  let mut pos = body_start
+  while 1 == 1 {
+    let mut crlf = -1
+    let mut k = pos
+    while k + 1 < total {
+      if r4_get8(data, k) == 13 && r4_get8(data, k + 1) == 10 {
+        crlf = k
+        break
+      }
+      k = k + 1
+    }
+    if crlf < 0 {
+      if total - pos > 4096 {
+        buf_free(out)
+        return -1
+      }
+      buf_free(out)
+      return 0
+    }
+    // Parse hex chunk size (ignoring optional ;extensions)
+    let mut sz = 0
+    let mut s = pos
+    let mut saw_digit = 0
+    while s < crlf {
+      let c = r4_get8(data, s)
+      if c == 59 || c == 32 || c == 9 { break }
+      let d = hw_hex_digit(c)
+      if d < 0 {
+        buf_free(out)
+        return -1
+      }
+      if sz > 134217727 {
+        buf_free(out)
+        return -2
+      }
+      sz = (sz << 4) | d
+      saw_digit = 1
+      s = s + 1
+    }
+    if saw_digit == 0 {
+      buf_free(out)
+      return -1
+    }
+    pos = crlf + 2
+    if sz == 0 {
+      // Wait for trailing CRLF (or trailers ending in CRLFCRLF)
+      if pos + 2 > total {
+        buf_free(out)
+        return 0
+      }
+      if r4_get8(data, pos) == 13 && r4_get8(data, pos + 1) == 10 {
+        let body = buf_to_str(out)
+        buf_free(out)
+        let res = r4_alloc(8)
+        r4_set32(res, 0, body)
+        r4_set32(res, 1, pos + 2)
+        return res
+      }
+      let mut t = pos
+      let mut tend = -1
+      while t + 3 < total {
+        if r4_get8(data, t) == 13 && r4_get8(data, t + 1) == 10 && r4_get8(data, t + 2) == 13 && r4_get8(data, t + 3) == 10 {
+          tend = t + 4
+          break
+        }
+        t = t + 1
+      }
+      if tend < 0 {
+        buf_free(out)
+        return 0
+      }
+      let body = buf_to_str(out)
+      buf_free(out)
+      let res = r4_alloc(8)
+      r4_set32(res, 0, body)
+      r4_set32(res, 1, tend)
+      return res
+    }
+    if buf_len(out) + sz > max_body {
+      buf_free(out)
+      return -2
+    }
+    if pos + sz + 2 > total {
+      buf_free(out)
+      return 0
+    }
+    if r4_get8(data, pos + sz) != 13 || r4_get8(data, pos + sz + 1) != 10 {
+      buf_free(out)
+      return -1
+    }
+    buf_push_slice(out, data, pos, pos + sz)
+    pos = pos + sz + 2
+  }
+  buf_free(out)
+  return -1
+}
+
+// Parse HTTP/1.1 request from rx_buf.
+// Returns: 0 (incomplete), -1 (bad headers/framing), -2 (body too large), or req handle.
+//@needs heap
+fn http_try_parse_req(rx_buf: Int, max_body: Int) -> Int {
+  let total = buf_len(rx_buf)
+  let hdr_end = hw_find_crlf2_buf(rx_buf)
+  if hdr_end < 0 {
+    if total > 65536 { return -1 }
+    return 0
+  }
+  if hdr_end > 65536 { return -1 }
+  let data = r4_get32(rx_buf, 0)
+  let body_start = hdr_end + 4
+
+  // Parse request line
+  let mut line_end = 0
+  while line_end < hdr_end {
+    if r4_get8(data, line_end) == 13 && line_end + 1 < hdr_end && r4_get8(data, line_end + 1) == 10 {
+      break
+    }
+    line_end = line_end + 1
+  }
+  let sp1 = s_find_byte_from(data, 0, 32)
+  if sp1 <= 0 || sp1 >= line_end { return -1 }
+  let sp2 = s_find_byte_from(data, sp1 + 1, 32)
+  if sp2 <= sp1 + 1 || sp2 >= line_end { return -1 }
+
+  let method = str_slice(data, 0, sp1)
+  let target = str_slice(data, sp1 + 1, sp2)
+  let qpos = s_find_byte_from(target, 0, 63)
+  let raw_path = if qpos >= 0 { str_slice(target, 0, qpos) } else { s_clone(target) }
+  let query = if qpos >= 0 { str_slice(target, qpos + 1, r4_len(target)) } else { s_empty() }
+  let mut pe = r4_len(raw_path)
+  while pe > 0 && r4_get8(raw_path, pe - 1) == 47 {
+    pe = pe - 1
+  }
+  let path = str_slice(raw_path, 0, pe)
+  r4_free(raw_path)
+
+  let hk = vec_new()
+  let hv = vec_new()
+  let mut content_len = -1
+  let mut is_chunked = 0
+  let mut is_ws = 0
+  let mut bad = 0
+  let mut pos = line_end + 2
+  while pos < hdr_end {
+    let mut le = pos
+    while le < hdr_end {
+      if r4_get8(data, le) == 13 && le + 1 <= hdr_end && r4_get8(data, le + 1) == 10 {
+        break
+      }
+      le = le + 1
+    }
+    if le > pos {
+      let mut colon = -1
+      let mut k = pos
+      while k < le {
+        if r4_get8(data, k) == 58 { colon = k break }
+        k = k + 1
+      }
+      if colon <= pos {
+        bad = 1
+        break
+      }
+      let hname_r = str_slice(data, pos, colon)
+      let hname = s_trim(hname_r)
+      r4_free(hname_r)
+      let hval_r = str_slice(data, colon + 1, le)
+      let hval = s_trim(hval_r)
+      r4_free(hval_r)
+      if s_eq_ci_lit(hname, "content-length") != 0 {
+        let cl = s_parse_uint_strict(hval)
+        if cl < 0 {
+          r4_free(hname)
+          r4_free(hval)
+          bad = 1
+          break
+        }
+        content_len = cl
+      } else if s_eq_ci_lit(hname, "transfer-encoding") != 0 {
+        let low = s_lower(hval)
+        if s_find_lit(low, "chunked") >= 0 { is_chunked = 1 }
+        r4_free(low)
+      } else if s_eq_ci_lit(hname, "upgrade") != 0 {
+        if s_eq_ci_lit(hval, "websocket") != 0 { is_ws = 1 }
+      }
+      vec_push(hk, hname)
+      vec_push(hv, hval)
+    }
+    pos = le + 2
+  }
+
+  let req = r4_alloc(40)
+  r4_set32(req, 0, method)
+  r4_set32(req, 1, target)
+  r4_set32(req, 2, path)
+  r4_set32(req, 3, query)
+  r4_set32(req, 4, hk)
+  r4_set32(req, 5, hv)
+  r4_set32(req, 6, 0)
+  r4_set32(req, 7, 0)
+  r4_set32(req, 8, is_ws)
+  r4_set32(req, 9, 0)
+
+  if bad != 0 {
+    http_req_free(req)
+    return -1
+  }
+
+  if is_chunked != 0 {
+    let dec = hw_decode_chunked(data, body_start, total, max_body)
+    if dec == 0 {
+      http_req_free(req)
+      return 0
+    }
+    if dec == -2 {
+      // Request body exceeded max_body — return error marker so caller can send 400 invalid_request!
+      r4_set32(req, 6, s_empty())
+      r4_set32(req, 7, total)
+      r4_set32(req, 9, 2)
+      return req
+    }
+    if dec < 0 {
+      http_req_free(req)
+      return -1
+    }
+    r4_set32(req, 6, r4_get32(dec, 0))
+    r4_set32(req, 7, r4_get32(dec, 1))
+    r4_free(dec)
+    return req
+  }
+
+  if content_len > max_body {
+    r4_set32(req, 6, s_empty())
+    r4_set32(req, 7, total)
+    r4_set32(req, 9, 2)
+    return req
+  }
+  if content_len > 0 {
+    if total - body_start < content_len {
+      http_req_free(req)
+      return 0
+    }
+    r4_set32(req, 6, str_slice(data, body_start, body_start + content_len))
+    r4_set32(req, 7, body_start + content_len)
+    return req
+  }
+  r4_set32(req, 6, s_empty())
+  r4_set32(req, 7, body_start)
+  return req
+}
+
+// --- HTTP/1.1 Response Builders ---
+
+//@needs heap
+fn hw_status_text(b: Int, status: Int) -> Int {
+  if status == 101 { return bp_lit(b, "Switching Protocols") }
+  if status == 200 { return bp_lit(b, "OK") }
+  if status == 201 { return bp_lit(b, "Created") }
+  if status == 204 { return bp_lit(b, "No Content") }
+  if status == 400 { return bp_lit(b, "Bad Request") }
+  if status == 401 { return bp_lit(b, "Unauthorized") }
+  if status == 403 { return bp_lit(b, "Forbidden") }
+  if status == 404 { return bp_lit(b, "Not Found") }
+  if status == 405 { return bp_lit(b, "Method Not Allowed") }
+  if status == 408 { return bp_lit(b, "Request Timeout") }
+  if status == 409 { return bp_lit(b, "Conflict") }
+  if status == 500 { return bp_lit(b, "Internal Server Error") }
+  if status == 501 { return bp_lit(b, "Not Implemented") }
+  return bp_lit(b, "Error")
+}
+
+//@needs heap
+fn http_build_json_resp(status: Int, json_body_h: Int) -> Int {
+  let blen = if status == 204 { 0 } else if json_body_h > 0 { r4_len(json_body_h) } else { 0 }
+  let b = buf_with_cap(blen + 160)
+  bp_lit(b, "HTTP/1.1 ")
+  buf_push_i32(b, status)
+  buf_push_byte(b, 32)
+  hw_status_text(b, status)
+  bp_lit(b, "\r\n")
+  if status != 204 {
+    bp_lit(b, "Content-Type: application/json; charset=utf-8\r\n")
+    bp_lit(b, "Content-Length: ")
+    buf_push_i32(b, blen)
+    bp_lit(b, "\r\n")
+  }
+  bp_lit(b, "Connection: close\r\n\r\n")
+  if status != 204 && blen > 0 {
+    buf_push_str(b, json_body_h)
+  }
+  let out = buf_to_str(b)
+  buf_free(b)
+  return out
+}
+
+//@needs heap
+fn http_build_error_resp(status: Int, code_h: Int, msg_h: Int) -> Int {
+  let jb = buf_new()
+  bp_lit(jb, "{\"error\":{\"code\":")
+  jr_write_escaped_str(jb, code_h)
+  bp_lit(jb, ",\"message\":")
+  jr_write_escaped_str(jb, msg_h)
+  bp_lit(jb, "}}")
+  let jstr = buf_to_str(jb)
+  buf_free(jb)
+  let resp = http_build_json_resp(status, jstr)
+  r4_free(jstr)
+  return resp
+}
+
+//@needs heap
+fn http_build_error_lit(status: Int, code_lit: Int, msg_lit: Int) -> Int {
+  let resp = http_build_error_resp(status, code_lit, msg_lit)
+  r4_free(code_lit)
+  r4_free(msg_lit)
+  return resp
+}
+
+//@needs heap
+fn http_build_bytes_resp(content_type_lit: Int, bytes_h: Int) -> Int {
+  let blen = r4_len(bytes_h)
+  let b = buf_with_cap(blen + 160)
+  bp_lit(b, "HTTP/1.1 200 OK\r\nContent-Type: ")
+  bp_lit(b, content_type_lit)
+  bp_lit(b, "\r\nContent-Length: ")
+  buf_push_i32(b, blen)
+  bp_lit(b, "\r\nConnection: close\r\n\r\n")
+  buf_push_str(b, bytes_h)
+  let out = buf_to_str(b)
+  buf_free(b)
+  return out
+}
+
+//@needs heap
+fn http_build_ws_upgrade_resp(accept_h: Int) -> Int {
+  let b = buf_with_cap(192)
+  bp_lit(b, "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ")
+  buf_push_str(b, accept_h)
+  bp_lit(b, "\r\n\r\n")
+  let out = buf_to_str(b)
+  buf_free(b)
+  return out
+}
+
+// --- RFC 6455 Server WebSocket Framing ---
+
+// Server-to-client frames are ALWAYS unmasked per RFC 6455 Section 5.1.
+//@needs heap
+fn ws_encode_server_frame(opcode: Int, payload_h: Int) -> Int {
+  let plen = if payload_h > 0 { r4_len(payload_h) } else { 0 }
+  let mut hdr_len = 2
+  if plen >= 126 && plen <= 65535 { hdr_len = 4 }
+  else if plen > 65535 { hdr_len = 10 }
+  let out = r4_alloc(hdr_len + plen)
+  r4_set8(out, 0, 0x80 | (opcode & 15))
+  if plen < 126 {
+    r4_set8(out, 1, plen)
+  } else if plen <= 65535 {
+    r4_set8(out, 1, 126)
+    r4_set8(out, 2, shr(plen, 8) & 255)
+    r4_set8(out, 3, plen & 255)
+  } else {
+    r4_set8(out, 1, 127)
+    r4_set8(out, 2, 0)
+    r4_set8(out, 3, 0)
+    r4_set8(out, 4, 0)
+    r4_set8(out, 5, 0)
+    r4_set8(out, 6, shr(plen, 24) & 255)
+    r4_set8(out, 7, shr(plen, 16) & 255)
+    r4_set8(out, 8, shr(plen, 8) & 255)
+    r4_set8(out, 9, plen & 255)
+  }
+  if plen > 0 {
+    r4_copy(out, hdr_len, payload_h, 0, plen)
+  }
+  return out
+}
+
+//@needs heap
+fn ws_encode_close_frame(code: Int, reason_lit: Int) -> Int {
+  let rlen = r4_len(reason_lit)
+  let pay = r4_alloc(2 + rlen)
+  r4_set8(pay, 0, shr(code, 8) & 255)
+  r4_set8(pay, 1, code & 255)
+  if rlen > 0 {
+    r4_copy(pay, 2, reason_lit, 0, rlen)
+  }
+  r4_free(reason_lit)
+  let frame = ws_encode_server_frame(WS_OP_CLOSE, pay)
+  r4_free(pay)
+  return frame
+}
+
+// Try to decode one client WebSocket frame from rx_buf.
+// Returns: 0 (incomplete), -1 (protocol error), or frame handle [0]=opcode, [1]=fin, [2]=payload_h.
+//@needs heap
+fn ws_try_decode_client_frame(rx_buf: Int) -> Int {
+  let avail = buf_len(rx_buf)
+  if avail < 2 { return 0 }
+  let data = r4_get32(rx_buf, 0)
+  let b0 = r4_get8(data, 0)
+  let b1 = r4_get8(data, 1)
+  let fin = shr(b0, 7) & 1
+  let opcode = b0 & 15
+  let masked = shr(b1, 7) & 1
+  let len7 = b1 & 127
+  let mut pos = 2
+  let mut plen = len7
+  if len7 == 126 {
+    if avail < 4 { return 0 }
+    plen = (r4_get8(data, 2) << 8) | r4_get8(data, 3)
+    pos = 4
+  } else if len7 == 127 {
+    if avail < 10 { return 0 }
+    let u0 = r4_get8(data, 2)
+    let u1 = r4_get8(data, 3)
+    let u2 = r4_get8(data, 4)
+    let u3 = r4_get8(data, 5)
+    let l0 = r4_get8(data, 6)
+    if u0 != 0 || u1 != 0 || u2 != 0 || u3 != 0 || l0 > 1 { return -1 }
+    plen = (l0 << 24) | (r4_get8(data, 7) << 16) | (r4_get8(data, 8) << 8) | r4_get8(data, 9)
+    pos = 10
+  }
+  if plen < 0 || plen > 16777216 { return -1 }
+  let mask_len = if masked != 0 { 4 } else { 0 }
+  if avail < pos + mask_len + plen { return 0 }
+  let payload = r4_alloc(plen)
+  if plen > 0 {
+    r4_copy(payload, 0, data, pos + mask_len, plen)
+    if masked != 0 {
+      let m0 = r4_get8(data, pos + 0)
+      let m1 = r4_get8(data, pos + 1)
+      let m2 = r4_get8(data, pos + 2)
+      let m3 = r4_get8(data, pos + 3)
+      let mut i = 0
+      while i < plen {
+        let rem = i & 3
+        let mut mb = m0
+        if rem == 1 { mb = m1 }
+        else if rem == 2 { mb = m2 }
+        else if rem == 3 { mb = m3 }
+        r4_set8(payload, i, r4_get8(payload, i) ^ mb)
+        i = i + 1
+      }
+    }
+  }
+  buf_drop_prefix(rx_buf, pos + mask_len + plen)
+  let frame = r4_alloc(12)
+  r4_set32(frame, 0, opcode)
+  r4_set32(frame, 1, fin)
+  r4_set32(frame, 2, payload)
+  return frame
+}
+
+//@needs heap
+fn ws_frame_free(f: Int) -> Int {
+  if f <= 0 { return 0 }
+  let p = r4_get32(f, 2)
+  if p > 0 { r4_free(p) }
+  return r4_free(f)
+}

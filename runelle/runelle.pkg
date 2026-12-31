@@ -1,0 +1,13 @@
+# Arcana Page API v1 & Folio Broker Supervisor (Runelle 1.1.0)
+name = arcana
+version = 1.1.0
+edition = 2026
+min_runelle = 1.1.0
+entry = src/main.runelle
+lib src/util.runelle
+lib src/json_raw.runelle
+lib src/policy.runelle
+lib src/http_ws.runelle
+lib src/broker.runelle
+lib src/server.runelle
+test tests/unit_test.runelle

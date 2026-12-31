@@ -1,0 +1,267 @@
+// Arcana Runelle 1.1.0: Pure Runelle Unit & Handle-Leak Stress Tests
+program
+
+extern fn r4_alloc(bytes: Int) -> Int
+extern fn r4_free(h: Int) -> Int
+extern fn r4_len(h: Int) -> Int
+extern fn r4_get8(h: Int, idx: Int) -> Int
+extern fn r4_set8(h: Int, idx: Int, v: Int) -> Int
+extern fn r4_get32(h: Int, idx: Int) -> Int
+extern fn r4_set32(h: Int, idx: Int, v: Int) -> Int
+
+//@needs heap, io
+fn t_assert(cond: Int, label_lit: Int) -> Int {
+  if cond == 0 {
+    eprint_lit("FAIL: ")
+    eprintln_s(label_lit)
+    r4_free(label_lit)
+    return 1
+  }
+  r4_free(label_lit)
+  return 0
+}
+
+//@needs heap, io
+fn test_json() -> Int {
+  let mut fails = 0
+  let src = "{\"x\":12.5,\"y\":-3.25e2,\"n\":42,\"neg\":-2147483648,\"ok\":true,\"nil\":null,\"emo\":\"\\uD83D\\uDE00\",\"Ref\":\"e1\"}"
+  let doc = jr_parse(src)
+  r4_free(src)
+  fails = fails + t_assert(jr_is_err(doc) == 0, "json parse valid")
+  let xn = jr_obj_get_ci_lit(doc, "x")
+  fails = fails + t_assert(xn > 0 && jr_kind(xn) == JR_NUM && r4_get32(xn, 3) == 0, "json float kind")
+  fails = fails + t_assert(s_eq_lit(r4_get32(xn, 1), "12.5") != 0, "json float raw")
+  let yn = jr_obj_get_ci_lit(doc, "y")
+  fails = fails + t_assert(yn > 0 && s_eq_lit(r4_get32(yn, 1), "-3.25e2") != 0, "json exp raw")
+  fails = fails + t_assert(jr_obj_get_i32_ci(doc, "n", -1) == 42, "json int 42")
+  fails = fails + t_assert(jr_obj_get_i32_ci(doc, "neg", 0) == -2147483648, "json INT_MIN")
+  let ref_s = jr_obj_get_str_ci(doc, "ref")
+  fails = fails + t_assert(ref_s > 0 && s_eq_lit(ref_s, "e1") != 0, "json case-insensitive lookup")
+  let emo = jr_obj_get_str_ci(doc, "emo")
+  fails = fails + t_assert(emo > 0 && r4_len(emo) == 4 && r4_get8(emo, 0) == 0xf0 && r4_get8(emo, 1) == 0x9f && r4_get8(emo, 2) == 0x98 && r4_get8(emo, 3) == 0x80, "json surrogate pair utf8")
+  let roundtrip = jr_stringify(doc)
+  let doc2 = jr_parse(roundtrip)
+  r4_free(roundtrip)
+  fails = fails + t_assert(jr_is_err(doc2) == 0, "json roundtrip parse")
+  jr_free(doc2)
+  jr_free(doc)
+
+  let bad1 = "{\"a\":01}"
+  let d_bad1 = jr_parse(bad1)
+  r4_free(bad1)
+  fails = fails + t_assert(jr_is_err(d_bad1) != 0, "json reject leading zero")
+  jr_free(d_bad1)
+
+  let bad2 = "{\"a\":1} trailing"
+  let d_bad2 = jr_parse(bad2)
+  r4_free(bad2)
+  fails = fails + t_assert(jr_is_err(d_bad2) != 0, "json reject trailing")
+  jr_free(d_bad2)
+
+  let bad3 = "\"\\uD83D\""
+  let d_bad3 = jr_parse(bad3)
+  r4_free(bad3)
+  fails = fails + t_assert(jr_is_err(d_bad3) != 0, "json reject unpaired surrogate")
+  jr_free(d_bad3)
+  return fails
+}
+
+//@needs heap, io
+fn test_b64_and_ws_accept() -> Int {
+  let mut fails = 0
+  // RFC 6455 official Sec-WebSocket-Accept test vector
+  let key = "dGhlIHNhbXBsZSBub25jZQ=="
+  let acc = ws_server_accept(key)
+  r4_free(key)
+  fails = fails + t_assert(s_eq_lit(acc, "s3pPLMBiTxaQ9kYGzzhZRbK+xOo=") != 0, "RFC 6455 Sec-WebSocket-Accept")
+  r4_free(acc)
+
+  // Base64 encode/decode round-trip with PNG magic header
+  let png = r4_alloc(10)
+  r4_set8(png, 0, 137) r4_set8(png, 1, 80) r4_set8(png, 2, 78) r4_set8(png, 3, 71)
+  r4_set8(png, 4, 13)  r4_set8(png, 5, 10) r4_set8(png, 6, 26) r4_set8(png, 7, 10)
+  r4_set8(png, 8, 0)   r4_set8(png, 9, 255)
+  let enc = arc_b64_encode(png)
+  let dec = arc_b64_decode(enc)
+  fails = fails + t_assert(dec > 0 && str_eq(png, dec) != 0, "b64 png roundtrip")
+  fails = fails + t_assert(arc_is_png_bytes(dec) != 0, "png magic valid")
+  r4_free(png)
+  r4_free(enc)
+  r4_free(dec)
+
+  let bad = "abc!"
+  let d_bad = arc_b64_decode(bad)
+  r4_free(bad)
+  fails = fails + t_assert(d_bad == -1, "b64 reject invalid char")
+  return fails
+}
+
+//@needs heap, io
+fn test_policy_and_refs() -> Int {
+  let mut fails = 0
+  let tok = "secret-token-123"
+  let good = "Bearer secret-token-123"
+  let bad1 = "Bearer secret-token-124"
+  let bad2 = "Basic secret-token-123"
+  fails = fails + t_assert(arc_check_bearer(tok, good) != 0, "bearer valid")
+  fails = fails + t_assert(arc_check_bearer(tok, bad1) == 0, "bearer mismatch")
+  fails = fails + t_assert(arc_check_bearer(tok, bad2) == 0, "bearer wrong scheme")
+  r4_free(tok) r4_free(good) r4_free(bad1) r4_free(bad2)
+
+  // Origin checks
+  let o1 = "http://127.0.0.1:3000"
+  let o2 = "https://LOCALHOST:8443"
+  let o3 = "http://[::1]:9000"
+  let o4 = "https://foreign.example"
+  let o5 = "http://127.0.0.1.evil.com"
+  let o6 = "   "
+  fails = fails + t_assert(arc_check_origin(0) != 0, "origin missing allowed")
+  fails = fails + t_assert(arc_check_origin(o6) != 0, "origin blank allowed")
+  fails = fails + t_assert(arc_check_origin(o1) != 0, "origin 127.0.0.1 allowed")
+  fails = fails + t_assert(arc_check_origin(o2) != 0, "origin LOCALHOST allowed")
+  fails = fails + t_assert(arc_check_origin(o3) != 0, "origin [::1] allowed")
+  fails = fails + t_assert(arc_check_origin(o4) == 0, "origin foreign denied")
+  fails = fails + t_assert(arc_check_origin(o5) == 0, "origin suffix spoof denied")
+  r4_free(o1) r4_free(o2) r4_free(o3) r4_free(o4) r4_free(o5) r4_free(o6)
+
+  // Folio allowed origins
+  let fo1 = "https://example.com/fixtures/"
+  let fo2 = "https://*"
+  let fo3 = "http://example.com"
+  let fo4 = "https://name:secret@example.com"
+  let fo5 = "https://example.com/?q=1"
+  let fo6 = "https://example.com/#frag"
+  let fo7 = "http://127.0.0.1:8080"
+  fails = fails + t_assert(arc_validate_folio_origin(fo1, 0) != 0, "folio https origin ok")
+  fails = fails + t_assert(arc_validate_folio_origin(fo2, 0) != 0, "folio wildcard ok")
+  fails = fails + t_assert(arc_validate_folio_origin(fo3, 0) == 0, "folio http denied by default")
+  fails = fails + t_assert(arc_validate_folio_origin(fo4, 0) == 0, "folio userinfo denied")
+  fails = fails + t_assert(arc_validate_folio_origin(fo5, 0) == 0, "folio query denied")
+  fails = fails + t_assert(arc_validate_folio_origin(fo6, 0) == 0, "folio frag denied")
+  fails = fails + t_assert(arc_validate_folio_origin(fo7, 0) == 0, "folio http loopback denied w/o flag")
+  fails = fails + t_assert(arc_validate_folio_origin(fo7, 1) != 0, "folio http loopback ok w/ flag")
+  r4_free(fo1) r4_free(fo2) r4_free(fo3) r4_free(fo4) r4_free(fo5) r4_free(fo6) r4_free(fo7)
+
+  // Fallback URL
+  let u1 = "https://example.com/a"
+  let u2 = "file:///etc/passwd"
+  fails = fails + t_assert(arc_validate_fallback_url(u1) != 0, "fallback https ok")
+  fails = fails + t_assert(arc_validate_fallback_url(u2) == 0, "fallback file denied")
+  r4_free(u1) r4_free(u2)
+
+  // Element reference rewriting (top-level + iframe f2e- prefix + stale detection)
+  let pfx = "abc123:"
+  let r1 = "folio-1-e4"
+  let c1 = arc_format_client_ref(pfx, r1)
+  fails = fails + t_assert(s_eq_lit(c1, "abc123:folio-1-e4") != 0, "ref format top")
+  let b1 = arc_resolve_broker_ref(pfx, c1)
+  fails = fails + t_assert(b1 > 0 && s_eq_lit(b1, "folio-1-e4") != 0, "ref resolve top")
+  r4_free(r1) r4_free(c1) r4_free(b1)
+
+  let r2 = "f12e-folio-1-e9"
+  let c2 = arc_format_client_ref(pfx, r2)
+  fails = fails + t_assert(s_eq_lit(c2, "f12e_abc123:folio-1-e9") != 0, "ref format frame")
+  let b2 = arc_resolve_broker_ref(pfx, c2)
+  fails = fails + t_assert(b2 > 0 && s_eq_lit(b2, "f12e-folio-1-e9") != 0, "ref resolve frame")
+  r4_free(r2) r4_free(c2) r4_free(b2)
+
+  let stale = "other:folio-1-e4"
+  fails = fails + t_assert(arc_resolve_broker_ref(pfx, stale) == -1, "ref stale top rejected")
+  r4_free(stale)
+  let stale2 = "f12e_other:folio-1-e9"
+  fails = fails + t_assert(arc_resolve_broker_ref(pfx, stale2) == -1, "ref stale frame rejected")
+  r4_free(stale2)
+  r4_free(pfx)
+  return fails
+}
+
+//@needs heap, io
+fn test_http_chunked_and_ws_frame() -> Int {
+  let mut fails = 0
+  let raw = "POST /v1/pages HTTP/1.1\r\nHost: 127.0.0.1\r\nTransfer-Encoding: chunked\r\nAuthorization: Bearer tok\r\n\r\n5\r\n{\"a\":\r\n2\r\n1}\r\n0\r\n\r\n"
+  let rx = buf_new()
+  buf_push_str(rx, raw)
+  r4_free(raw)
+  let req = http_try_parse_req(rx, 2097152)
+  fails = fails + t_assert(req > 0 && r4_get32(req, 9) == 0, "http chunked parsed")
+  fails = fails + t_assert(s_eq_lit(r4_get32(req, 6), "{\"a\":1}") != 0, "http chunked body")
+  http_req_free(req)
+  buf_clear(rx)
+
+  // Oversized chunked body must return err_kind == 2
+  let big = "POST /v1/pages HTTP/1.1\r\nHost: 127.0.0.1\r\nTransfer-Encoding: chunked\r\n\r\n10\r\n0123456789abcdef\r\n0\r\n\r\n"
+  buf_push_str(rx, big)
+  r4_free(big)
+  let req2 = http_try_parse_req(rx, 8)
+  fails = fails + t_assert(req2 > 0 && r4_get32(req2, 9) == 2, "http chunked oversize detected")
+  http_req_free(req2)
+  buf_free(rx)
+
+  // WS unmasked frame encode + decode round-trip
+  let pay = "hello-ws"
+  let frame = ws_encode_server_frame(WS_OP_TEXT, pay)
+  let wrx = buf_new()
+  buf_push_str(wrx, frame)
+  let dec = ws_try_decode_client_frame(wrx)
+  fails = fails + t_assert(dec > 0 && r4_get32(dec, 0) == WS_OP_TEXT && str_eq(r4_get32(dec, 2), pay) != 0, "ws frame roundtrip")
+  ws_frame_free(dec)
+  buf_free(wrx)
+  r4_free(frame)
+  r4_free(pay)
+  return fails
+}
+
+//@needs heap, io
+fn test_handle_leak_stress() -> Int {
+  // 5000 iterations of JSON parse + origin check + ref rewrite + WS accept + base64
+  // If any literal or temporary handle leaks, the 131,071-slot heap traps/exhausts.
+  let mut i = 0
+  while i < 5000 {
+    let s = "{\"url\":\"https://example.com\",\"ref\":\"f1e_p:e1\",\"n\":7}"
+    let d = jr_parse(s)
+    r4_free(s)
+    let u = jr_obj_get_str_ci(d, "url")
+    let ok = arc_validate_folio_origin(u, 0)
+    if ok == 0 { jr_free(d) return 1 }
+    let r = jr_obj_get_str_ci(d, "ref")
+    let pfx = "p:"
+    let br = arc_resolve_broker_ref(pfx, r)
+    r4_free(pfx)
+    if br <= 0 { jr_free(d) return 1 }
+    r4_free(br)
+    jr_free(d)
+
+    let k = "dGhlIHNhbXBsZSBub25jZQ=="
+    let a = ws_server_accept(k)
+    r4_free(k)
+    r4_free(a)
+
+    let b = buf_new()
+    bp_lit(b, "iter-")
+    buf_push_i32(b, i)
+    let bs = buf_to_str(b)
+    buf_free(b)
+    let e = arc_b64_encode(bs)
+    let dd = arc_b64_decode(e)
+    r4_free(bs) r4_free(e) r4_free(dd)
+
+    i = i + 1
+  }
+  return 0
+}
+
+//@needs heap, io
+fn main() -> Int {
+  let mut fails = 0
+  fails = fails + test_json()
+  fails = fails + test_b64_and_ws_accept()
+  fails = fails + test_policy_and_refs()
+  fails = fails + test_http_chunked_and_ws_frame()
+  fails = fails + test_handle_leak_stress()
+  if fails != 0 {
+    eprintln_lit("Arcana Runelle unit tests FAILED")
+    return 1
+  }
+  println_lit("Arcana Runelle unit tests: ALL PASSED (including 5000-iter leak stress)")
+  return 0
+}

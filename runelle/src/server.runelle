@@ -1,0 +1,2026 @@
+// Arcana Runelle 1.1.0: Single-Threaded Non-Blocking Loopback HTTP/1.1 + WS Page API v1 Server
+module server
+
+extern fn r4_alloc(bytes: Int) -> Int
+extern fn r4_free(h: Int) -> Int
+extern fn r4_len(h: Int) -> Int
+extern fn r4_get8(h: Int, idx: Int) -> Int
+extern fn r4_set8(h: Int, idx: Int, v: Int) -> Int
+extern fn r4_get32(h: Int, idx: Int) -> Int
+extern fn r4_set32(h: Int, idx: Int, v: Int) -> Int
+
+const CONN_HTTP_READ: Int = 0
+const CONN_HTTP_OP: Int = 1
+const CONN_WS: Int = 2
+const CONN_HTTP_WRITE: Int = 3
+const CONN_DEAD: Int = 4
+
+const OP_CREATE_PAGE: Int = 1
+const OP_SNAPSHOT: Int = 2
+const OP_NAVIGATE: Int = 3
+const OP_CLICK: Int = 4
+const OP_SIMPLE_OK: Int = 5
+const OP_EVALUATE: Int = 6
+const OP_WAIT_IDLE: Int = 7
+const OP_WAIT_POLL: Int = 8
+const OP_GET_COOKIES: Int = 9
+const OP_SET_COOKIES: Int = 10
+const OP_EXPORT_STORAGE: Int = 11
+const OP_RESTORE_STORAGE: Int = 12
+const OP_SCREENSHOT: Int = 13
+
+const MAX_CREATE_BODY_BYTES: Int = 2097152
+const MAX_ACTION_BODY_BYTES: Int = 8388608
+const MAX_INLINE_HTML_BYTES: Int = 1048576
+
+// --- Connection Struct (64 bytes = 16 words) ---
+//   [0]=fd_h, [1]=kind, [2]=rx_buf, [3]=tx_buf, [4]=tx_off,
+//   [5]=ws_page_h, [6]=ws_filter_h (0=all), [7]=ws_keep_latest,
+//   [8]=ws_queue_vec, [9]=ws_overflowed, [10]=ws_closing,
+//   [11]=op_h, [12]=close_after_tx, [13]=created_ms,
+//   [14]=ws_page_id_h, [15]=unused
+
+// --- Async Op Struct (64 bytes = 16 words) ---
+//   [0]=kind, [1]=step, [2]=page_h, [3]=await_rid,
+//   [4]=owns_page (1 for uncommitted CREATE), [5]=s1 (owned str), [6]=s2 (owned str),
+//   [7]=s3 (owned str), [8]=i1, [9]=i2, [10]=start_ms, [11]=next_poll_ms,
+//   [12]=timeout_ms, [13]=hist_mode (0=push,1=back,2=forward,3=reload),
+//   [14]=s4 (owned str), [15]=unused
+
+// --- Server Struct (32 bytes = 8 words) ---
+//   [0]=ev_h, [1]=listen_fd_h, [2]=port, [3]=opts_h,
+//   [4]=pages_vec, [5]=conns_vec, [6]=running, [7]=parent_pid
+
+//@needs heap
+fn op_new(kind: Int, page_h: Int) -> Int {
+  let op = r4_alloc(64)
+  let mut i = 0
+  while i < 16 { r4_set32(op, i, 0) i = i + 1 }
+  r4_set32(op, 0, kind)
+  r4_set32(op, 2, page_h)
+  return op
+}
+
+//@needs clock, heap, proc
+fn op_free(op: Int) -> Int {
+  if op <= 0 { return 0 }
+  if r4_get32(op, 4) != 0 && r4_get32(op, 2) > 0 {
+    page_free(r4_get32(op, 2))
+  }
+  let s1 = r4_get32(op, 5)
+  let s2 = r4_get32(op, 6)
+  let s3 = r4_get32(op, 7)
+  let s4 = r4_get32(op, 14)
+  if s1 > 0 { r4_free(s1) }
+  if s2 > 0 { r4_free(s2) }
+  if s3 > 0 { r4_free(s3) }
+  if s4 > 0 { r4_free(s4) }
+  return r4_free(op)
+}
+
+//@needs heap
+fn conn_new(fd_h: Int) -> Int {
+  let c = r4_alloc(64)
+  let mut i = 0
+  while i < 16 { r4_set32(c, i, 0) i = i + 1 }
+  r4_set32(c, 0, fd_h)
+  r4_set32(c, 1, CONN_HTTP_READ)
+  r4_set32(c, 2, buf_with_cap(4096))
+  r4_set32(c, 3, buf_with_cap(4096))
+  r4_set32(c, 8, vec_new())
+  r4_set32(c, 13, ev_now_ms())
+  return c
+}
+
+//@needs heap
+fn conn_queue_bytes(conn: Int, data_h: Int) -> Int {
+  let tx = r4_get32(conn, 3)
+  buf_push_str(tx, data_h)
+  return 0
+}
+
+//@needs heap
+fn conn_send_resp(conn: Int, resp_h: Int) -> Int {
+  conn_queue_bytes(conn, resp_h)
+  r4_free(resp_h)
+  r4_set32(conn, 1, CONN_HTTP_WRITE)
+  r4_set32(conn, 12, 1)
+  return 0
+}
+
+//@needs heap
+fn conn_send_err(conn: Int, status: Int, code_lit: Int, msg_lit: Int) -> Int {
+  let r = http_build_error_lit(status, code_lit, msg_lit)
+  return conn_send_resp(conn, r)
+}
+
+//@needs heap
+fn conn_send_berr(conn: Int, berr: Int) -> Int {
+  let r = http_build_error_resp(r4_get32(berr, 0), r4_get32(berr, 1), r4_get32(berr, 2))
+  berr_free(berr)
+  return conn_send_resp(conn, r)
+}
+
+//@needs heap
+fn conn_send_ok_json(conn: Int) -> Int {
+  let j = "{\"ok\":true}"
+  let r = http_build_json_resp(200, j)
+  r4_free(j)
+  return conn_send_resp(conn, r)
+}
+
+//@needs heap
+fn vec_remove_ptr(v: Int, target: Int) -> Int {
+  let n = vec_len(v)
+  let mut i = 0
+  while i < n {
+    if vec_get(v, i) == target {
+      let mut j = i + 1
+      while j < n {
+        vec_set(v, j - 1, vec_get(v, j))
+        j = j + 1
+      }
+      vec_pop(v)
+      return 1
+    }
+    i = i + 1
+  }
+  return 0
+}
+
+//@needs heap
+fn conn_detach_ws(conn: Int) -> Int {
+  let p = r4_get32(conn, 5)
+  if p > 0 {
+    vec_remove_ptr(r4_get32(p, 12), conn)
+    r4_set32(conn, 5, 0)
+  }
+  return 0
+}
+
+//@needs clock, heap, proc
+fn conn_close_and_free(srv: Int, conn: Int) -> Int {
+  conn_detach_ws(conn)
+  let fd = r4_get32(conn, 0)
+  if fd > 0 {
+    ev_unwatch(r4_get32(srv, 0), fd)
+    ev_close(fd)
+    r4_set32(conn, 0, 0)
+  }
+  let op = r4_get32(conn, 11)
+  if op > 0 {
+    op_free(op)
+    r4_set32(conn, 11, 0)
+  }
+  let rx = r4_get32(conn, 2)
+  let tx = r4_get32(conn, 3)
+  let flt = r4_get32(conn, 6)
+  let q = r4_get32(conn, 8)
+  let pid = r4_get32(conn, 14)
+  if rx > 0 { buf_free(rx) }
+  if tx > 0 { buf_free(tx) }
+  if flt > 0 { r4_free(flt) }
+  if q > 0 {
+    let mut i = 0
+    while i < vec_len(q) { r4_free(vec_get(q, i)) i = i + 1 }
+    vec_free(q)
+  }
+  if pid > 0 { r4_free(pid) }
+  return r4_free(conn)
+}
+
+//@needs heap
+fn srv_find_page(srv: Int, page_id_h: Int) -> Int {
+  let pages = r4_get32(srv, 4)
+  let n = vec_len(pages)
+  let mut i = 0
+  while i < n {
+    let p = vec_get(pages, i)
+    if str_eq(r4_get32(p, 0), page_id_h) != 0 {
+      return p
+    }
+    i = i + 1
+  }
+  return 0
+}
+
+//@needs heap
+fn srv_update_watch(srv: Int, conn: Int) -> Int {
+  let fd = r4_get32(conn, 0)
+  if fd <= 0 { return 0 }
+  let pending_tx = buf_len(r4_get32(conn, 3)) - r4_get32(conn, 4)
+  let interest = if pending_tx > 0 { EV_READ | EV_WRITE } else { EV_READ }
+  ev_watch(r4_get32(srv, 0), fd, interest, 2)
+  return 0
+}
+
+// --- JSON Argument Builders ---
+
+//@needs heap
+fn srv_wrap_eval_expr(expr_h: Int) -> Int {
+  let b = buf_with_cap(r4_len(expr_h) + 40)
+  bp_lit(b, "JSON.stringify(({ value: (")
+  buf_push_str(b, expr_h)
+  bp_lit(b, ") }))")
+  let out = buf_to_str(b)
+  buf_free(b)
+  return out
+}
+
+//@needs heap
+fn srv_field_str(key_lit: Int, val_h: Int) -> Int {
+  let b = buf_with_cap(r4_len(key_lit) + r4_len(val_h) + 16)
+  jr_write_escaped_str(b, key_lit)
+  r4_free(key_lit)
+  buf_push_byte(b, 58)
+  jr_write_escaped_str(b, val_h)
+  let out = buf_to_str(b)
+  buf_free(b)
+  return out
+}
+
+//@needs heap
+fn srv_field_raw(key_lit: Int, raw_json_h: Int) -> Int {
+  let b = buf_with_cap(r4_len(key_lit) + r4_len(raw_json_h) + 8)
+  jr_write_escaped_str(b, key_lit)
+  r4_free(key_lit)
+  buf_push_byte(b, 58)
+  buf_push_str(b, raw_json_h)
+  let out = buf_to_str(b)
+  buf_free(b)
+  return out
+}
+
+//@needs heap
+fn srv_start_op(conn: Int, op: Int) -> Int {
+  r4_set32(conn, 1, CONN_HTTP_OP)
+  r4_set32(conn, 11, op)
+  return 0
+}
+
+// Extract path segment after "/v1/pages/". Writes [page_id_h, op_h] into out_pair (owned).
+//@needs heap
+fn srv_split_page_path(path_h: Int, out_pair: Int) -> Int {
+  let pfx = "/v1/pages/"
+  if s_starts_with(path_h, pfx) == 0 {
+    r4_free(pfx)
+    return 0
+  }
+  r4_free(pfx)
+  let n = r4_len(path_h)
+  let mut i = 10
+  while i < n && r4_get8(path_h, i) == 47 { i = i + 1 }
+  if i >= n { return 0 }
+  let id_st = i
+  while i < n && r4_get8(path_h, i) != 47 { i = i + 1 }
+  let pid = str_slice(path_h, id_st, i)
+  while i < n && r4_get8(path_h, i) == 47 { i = i + 1 }
+  let op_st = i
+  while i < n && r4_get8(path_h, i) != 47 { i = i + 1 }
+  let op = str_slice(path_h, op_st, i)
+  r4_set32(out_pair, 0, pid)
+  r4_set32(out_pair, 1, op)
+  return 1
+}
+
+// Check if a JSON number node is finite & returns its raw lexeme or error.
+//@needs heap
+fn srv_get_num_raw_ci(obj: Int, key_lit: Int, def_lit: Int) -> Int {
+  let node = jr_obj_get_ci_lit(obj, key_lit)
+  if node <= 0 { return def_lit }
+  r4_free(def_lit)
+  if jr_kind(node) != JR_NUM { return 0 }
+  let raw = r4_get32(node, 1)
+  if s_is_finite_json_num(raw) == 0 { return 0 }
+  return s_clone(raw)
+}
+
+// --- Route Dispatch ---
+
+//@needs clock, env, fs, heap, proc
+fn srv_handle_health(srv: Int, conn: Int) -> Int {
+  let _unused = srv
+  let body = "{\"apiVersion\":\"v1\",\"engine\":{\"product\":\"Folio.ContentHost/native\",\"protocolVersion\":\"v1\",\"backend\":\"folio\"}}"
+  let r = http_build_json_resp(200, body)
+  r4_free(body)
+  return conn_send_resp(conn, r)
+}
+
+//@needs heap
+fn srv_handle_tabs(srv: Int, conn: Int) -> Int {
+  let pages = r4_get32(srv, 4)
+  let b = buf_new()
+  buf_push_byte(b, 91)
+  let mut i = 0
+  while i < vec_len(pages) {
+    if i > 0 { buf_push_byte(b, 44) }
+    let p = vec_get(pages, i)
+    bp_lit(b, "{\"targetId\":")
+    jr_write_escaped_str(b, r4_get32(p, 0))
+    bp_lit(b, ",\"url\":")
+    jr_write_escaped_str(b, r4_get32(p, 5))
+    bp_lit(b, ",\"title\":")
+    jr_write_escaped_str(b, r4_get32(p, 6))
+    buf_push_byte(b, 125)
+    i = i + 1
+  }
+  buf_push_byte(b, 93)
+  let json = buf_to_str(b)
+  buf_free(b)
+  let r = http_build_json_resp(200, json)
+  r4_free(json)
+  return conn_send_resp(conn, r)
+}
+
+//@needs heap
+fn srv_handle_logs(conn: Int, page: Int) -> Int {
+  let logs = r4_get32(page, 11)
+  let b = buf_new()
+  buf_push_byte(b, 91)
+  let mut i = 0
+  while i < vec_len(logs) {
+    if i > 0 { buf_push_byte(b, 44) }
+    buf_push_str(b, vec_get(logs, i))
+    i = i + 1
+  }
+  buf_push_byte(b, 93)
+  let json = buf_to_str(b)
+  buf_free(b)
+  let r = http_build_json_resp(200, json)
+  r4_free(json)
+  return conn_send_resp(conn, r)
+}
+
+//@needs clock, env, fs, heap, proc
+fn srv_handle_create_page(srv: Int, conn: Int, req: Int) -> Int {
+  let opts = r4_get32(srv, 3)
+  let body_h = r4_get32(req, 6)
+  let mut url_s = 0
+  let mut html_s = 0
+  if r4_len(body_h) > 0 && s_is_blank(body_h) == 0 {
+    let doc = jr_parse(body_h)
+    if jr_is_err(doc) != 0 {
+      jr_free(doc)
+      return conn_send_err(conn, 400, "invalid_request", "Invalid JSON body.")
+    }
+    if jr_kind(doc) == JR_OBJ {
+      let un = jr_obj_get_ci_lit(doc, "url")
+      if un > 0 && jr_kind(un) != JR_NULL {
+        if jr_kind(un) != JR_STR {
+          jr_free(doc)
+          return conn_send_err(conn, 400, "invalid_request", "url must be a string.")
+        }
+        url_s = s_clone(r4_get32(un, 1))
+      }
+      let hn = jr_obj_get_ci_lit(doc, "html")
+      if hn > 0 && jr_kind(hn) != JR_NULL {
+        if jr_kind(hn) != JR_STR {
+          if url_s > 0 { r4_free(url_s) }
+          jr_free(doc)
+          return conn_send_err(conn, 400, "invalid_request", "html must be a string.")
+        }
+        html_s = s_clone(r4_get32(hn, 1))
+      }
+    }
+    jr_free(doc)
+  }
+  if html_s > 0 && r4_len(html_s) > MAX_INLINE_HTML_BYTES {
+    if url_s > 0 { r4_free(url_s) }
+    r4_free(html_s)
+    return conn_send_err(conn, 400, "invalid_request", "inline HTML must not exceed 1 MiB.")
+  }
+  if html_s > 0 && url_s > 0 && s_eq_lit(url_s, "about:blank") == 0 {
+    r4_free(url_s)
+    r4_free(html_s)
+    return conn_send_err(conn, 400, "invalid_request", "inline HTML can only be loaded at about:blank.")
+  }
+  let page = page_new(opts)
+  if page <= 0 {
+    if url_s > 0 { r4_free(url_s) }
+    if html_s > 0 { r4_free(html_s) }
+    return conn_send_err(conn, 500, "engine_error", "Unable to start the Folio broker.")
+  }
+  let op = op_new(OP_CREATE_PAGE, page)
+  r4_set32(op, 4, 1) // owns uncommitted page until committed
+  r4_set32(op, 5, url_s)
+  r4_set32(op, 6, html_s)
+  return srv_start_op(conn, op)
+}
+
+//@needs clock, heap, proc
+fn srv_handle_delete_page(srv: Int, conn: Int, page: Int) -> Int {
+  // Remove page from srv.pages
+  vec_remove_ptr(r4_get32(srv, 4), page)
+  // Detach & gracefully close all WS subscribers on this page
+  let subs = r4_get32(page, 12)
+  while vec_len(subs) > 0 {
+    let sc = vec_pop(subs)
+    r4_set32(sc, 5, 0)
+    if r4_get32(sc, 10) == 0 {
+      let cf = ws_encode_close_frame(1000, "closed")
+      conn_queue_bytes(sc, cf)
+      r4_free(cf)
+      r4_set32(sc, 10, 1)
+      srv_update_watch(srv, sc)
+    }
+  }
+  // Fail any other pending HTTP ops targeting this page
+  let conns = r4_get32(srv, 5)
+  let mut ci = 0
+  while ci < vec_len(conns) {
+    let c = vec_get(conns, ci)
+    if c != conn && r4_get32(c, 1) == CONN_HTTP_OP {
+      let cop = r4_get32(c, 11)
+      if cop > 0 && r4_get32(cop, 2) == page {
+        op_free(cop)
+        r4_set32(c, 11, 0)
+        conn_send_err(c, 404, "page_not_found", "The page does not exist.")
+      }
+    }
+    ci = ci + 1
+  }
+  page_free(page)
+  let r = http_build_json_resp(204, 0)
+  return conn_send_resp(conn, r)
+}
+
+//@needs heap
+fn srv_handle_ws_upgrade(srv: Int, conn: Int, req: Int) -> Int {
+  let query = r4_get32(req, 3)
+  let page_id = http_query_get(query, "pageId")
+  if page_id <= 0 {
+    return conn_send_err(conn, 404, "page_not_found", "A pageId query parameter is required.")
+  }
+  let page = srv_find_page(srv, page_id)
+  if page <= 0 {
+    r4_free(page_id)
+    return conn_send_err(conn, 404, "page_not_found", "A pageId query parameter is required.")
+  }
+  let ev_flt = http_query_get(query, "event")
+  if ev_flt > 0 && r4_len(ev_flt) == 0 {
+    r4_free(ev_flt)
+    r4_free(page_id)
+    return conn_send_err(conn, 400, "invalid_event", "The event filter cannot be empty.")
+  }
+  let ws_key = http_req_header(req, "sec-websocket-key")
+  if ws_key <= 0 || s_is_blank(ws_key) != 0 {
+    if ev_flt > 0 { r4_free(ev_flt) }
+    r4_free(page_id)
+    return conn_send_err(conn, 400, "invalid_request", "Missing Sec-WebSocket-Key header.")
+  }
+  let accept = ws_server_accept(ws_key)
+  let upg = http_build_ws_upgrade_resp(accept)
+  r4_free(accept)
+  conn_queue_bytes(conn, upg)
+  r4_free(upg)
+
+  r4_set32(conn, 1, CONN_WS)
+  r4_set32(conn, 5, page)
+  if ev_flt > 0 {
+    r4_set32(conn, 6, ev_flt)
+    r4_set32(conn, 7, s_eq_lit(ev_flt, "Page.screencastFrame"))
+  } else {
+    r4_set32(conn, 6, 0)
+    r4_set32(conn, 7, 0)
+  }
+  r4_set32(conn, 14, page_id)
+  r4_set32(conn, 12, 0)
+  vec_push(r4_get32(page, 12), conn)
+  return 0
+}
+
+//@needs heap
+fn srv_build_storage_restore_js(state_json_h: Int) -> Int {
+  let quoted = jr_quote_str(state_json_h)
+  let b = buf_with_cap(r4_len(quoted) + 320)
+  bp_lit(b, "(()=>{const state=JSON.parse(")
+  buf_push_str(b, quoted)
+  bp_lit(b, ");if(location.origin!==state.Origin)return false;localStorage.clear();sessionStorage.clear();for(const[k,v]of Object.entries(state.LocalStorage||{}))localStorage.setItem(k,v);for(const[k,v]of Object.entries(state.SessionStorage||{}))sessionStorage.setItem(k,v);return true;})()")
+  r4_free(quoted)
+  let out = buf_to_str(b)
+  buf_free(b)
+  return out
+}
+
+//@needs heap
+fn srv_parse_storage_restore_op(conn: Int, page: Int, doc: Int) -> Int {
+  if doc <= 0 || jr_kind(doc) != JR_OBJ {
+    return conn_send_err(conn, 400, "invalid_request", "storage state is invalid.")
+  }
+  let cookies = jr_obj_get_ci_lit(doc, "cookies")
+  if cookies > 0 && jr_kind(cookies) == JR_ARR && jr_arr_len(cookies) > 0 {
+    return conn_send_err(conn, 501, "unsupported_operation", "Folio storage restore does not support cookies.")
+  }
+  let origin_n = jr_obj_get_ci_lit(doc, "origin")
+  let origin_s = if origin_n > 0 && jr_kind(origin_n) == JR_STR { r4_get32(origin_n, 1) } else { 0 }
+  let local_n = jr_obj_get_ci_lit(doc, "localStorage")
+  let sess_n = jr_obj_get_ci_lit(doc, "sessionStorage")
+  let b = buf_new()
+  bp_lit(b, "{\"Origin\":")
+  if origin_s > 0 { jr_write_escaped_str(b, origin_s) } else { bp_lit(b, "\"\"") }
+  bp_lit(b, ",\"LocalStorage\":")
+  if local_n > 0 && jr_kind(local_n) == JR_OBJ { jr_write_val(b, local_n) } else { bp_lit(b, "{}") }
+  bp_lit(b, ",\"SessionStorage\":")
+  if sess_n > 0 && jr_kind(sess_n) == JR_OBJ { jr_write_val(b, sess_n) } else { bp_lit(b, "{}") }
+  buf_push_byte(b, 125)
+  let state_json = buf_to_str(b)
+  buf_free(b)
+  let js = srv_build_storage_restore_js(state_json)
+  r4_free(state_json)
+  let op = op_new(OP_RESTORE_STORAGE, page)
+  r4_set32(op, 5, js)
+  return srv_start_op(conn, op)
+}
+
+//@needs clock, env, fs, heap, proc
+fn srv_dispatch_page_post(srv: Int, conn: Int, page: Int, oper: Int, doc: Int) -> Int {
+  let opts = r4_get32(srv, 3)
+  let body_obj = if doc > 0 && jr_kind(doc) == JR_OBJ { doc } else { 0 }
+
+  if s_eq_lit(oper, "storage") != 0 {
+    return srv_parse_storage_restore_op(conn, page, doc)
+  }
+  if s_eq_lit(oper, "cdp") != 0 {
+    if body_obj <= 0 {
+      return conn_send_err(conn, 400, "invalid_request", "CDP request is required.")
+    }
+    let meth = jr_obj_get_str_ci(body_obj, "method")
+    if meth <= 0 {
+      return conn_send_err(conn, 400, "invalid_request", "method is required.")
+    }
+    return conn_send_err(conn, 501, "unsupported_operation", "Folio CDP is not supported in this offline fixture slice.")
+  }
+  if s_eq_lit(oper, "find") != 0 {
+    let q = jr_obj_get_str_ci(body_obj, "value")
+    if q <= 0 {
+      return conn_send_err(conn, 400, "invalid_request", "value is required.")
+    }
+    let qlow = s_lower(q)
+    let qq = jr_quote_str(qlow)
+    r4_free(qlow)
+    let jb = buf_new()
+    bp_lit(jb, "Array.from(document.querySelectorAll('a,button,input,textarea,select,[role]')).filter(el => (el.innerText || el.getAttribute('aria-label') || el.value || '').toLowerCase().includes(")
+    buf_push_str(jb, qq)
+    bp_lit(jb, ")).map(el => ({tag:el.tagName.toLowerCase(),text:(el.innerText||el.getAttribute('aria-label')||el.value||'').trim()}))")
+    r4_free(qq)
+    let expr = buf_to_str(jb)
+    buf_free(jb)
+    let op = op_new(OP_EVALUATE, page)
+    r4_set32(op, 5, expr)
+    return srv_start_op(conn, op)
+  }
+  if s_eq_lit(oper, "evaluate") != 0 {
+    let expr = jr_obj_get_str_ci(body_obj, "expression")
+    if expr <= 0 || s_is_blank(expr) != 0 {
+      return conn_send_err(conn, 400, "invalid_request", "expression is required.")
+    }
+    let op = op_new(OP_EVALUATE, page)
+    r4_set32(op, 5, s_clone(expr))
+    return srv_start_op(conn, op)
+  }
+  if s_eq_lit(oper, "wait") != 0 {
+    let cond = jr_obj_get_str_ci(body_obj, "condition")
+    if cond <= 0 {
+      return conn_send_err(conn, 400, "invalid_request", "condition is required.")
+    }
+    let wval = jr_obj_get_str_ci(body_obj, "value")
+    if wval <= 0 {
+      return conn_send_err(conn, 400, "invalid_request", "value is required.")
+    }
+    let t_raw = jr_obj_get_i32_ci(body_obj, "timeoutMs", 10000)
+    let tms = if t_raw > 0 && t_raw <= 120000 { t_raw } else { 10000 }
+    if s_eq_lit(cond, "networkidle") != 0 {
+      let op = op_new(OP_WAIT_IDLE, page)
+      r4_set32(op, 12, tms)
+      return srv_start_op(conn, op)
+    }
+    let mut expr = 0
+    if s_eq_lit(cond, "selector") != 0 {
+      let qw = jr_quote_str(wval)
+      let jb = buf_new()
+      bp_lit(jb, "document.querySelector(")
+      buf_push_str(jb, qw)
+      bp_lit(jb, ") !== null")
+      r4_free(qw)
+      expr = buf_to_str(jb)
+      buf_free(jb)
+    } else if s_eq_lit(cond, "text") != 0 {
+      let qw = jr_quote_str(wval)
+      let jb = buf_new()
+      bp_lit(jb, "(document.body?.innerText || '').includes(")
+      buf_push_str(jb, qw)
+      bp_lit(jb, ")")
+      r4_free(qw)
+      expr = buf_to_str(jb)
+      buf_free(jb)
+    } else if s_eq_lit(cond, "expression") != 0 {
+      let jb = buf_new()
+      bp_lit(jb, "Boolean(")
+      buf_push_str(jb, wval)
+      bp_lit(jb, ")")
+      expr = buf_to_str(jb)
+      buf_free(jb)
+    } else {
+      return conn_send_err(conn, 400, "invalid_request", "condition must be selector, text, or expression.")
+    }
+    let op = op_new(OP_WAIT_POLL, page)
+    r4_set32(op, 5, expr)
+    r4_set32(op, 10, ev_now_ms())
+    r4_set32(op, 11, ev_now_ms())
+    r4_set32(op, 12, tms)
+    return srv_start_op(conn, op)
+  }
+  if s_eq_lit(oper, "viewport") != 0 {
+    let w = jr_obj_get_i32_ci(body_obj, "width", 1280)
+    let h = jr_obj_get_i32_ci(body_obj, "height", 720)
+    if w <= 0 || h <= 0 {
+      return conn_send_err(conn, 400, "invalid_request", "viewport width and height must be positive.")
+    }
+    let jb = buf_new()
+    bp_lit(jb, "\"width\":")
+    buf_push_i32(jb, w)
+    bp_lit(jb, ",\"height\":")
+    buf_push_i32(jb, h)
+    let op = op_new(OP_SIMPLE_OK, page)
+    r4_set32(op, 5, "viewport")
+    r4_set32(op, 6, buf_to_str(jb))
+    buf_free(jb)
+    return srv_start_op(conn, op)
+  }
+  if s_eq_lit(oper, "click-at") != 0 {
+    let xr = srv_get_num_raw_ci(body_obj, "x", "0")
+    let yr = srv_get_num_raw_ci(body_obj, "y", "0")
+    if xr <= 0 || yr <= 0 {
+      if xr > 0 { r4_free(xr) }
+      if yr > 0 { r4_free(yr) }
+      return conn_send_err(conn, 400, "invalid_request", "x and y must be finite numbers.")
+    }
+    let btn_n = jr_obj_get_str_ci(body_obj, "button")
+    let btn = if btn_n > 0 { btn_n } else { 0 }
+    let btn_ok = if btn <= 0 { 1 } else if s_eq_lit(btn, "left") != 0 || s_eq_lit(btn, "right") != 0 || s_eq_lit(btn, "middle") != 0 { 1 } else { 0 }
+    if btn_ok == 0 {
+      r4_free(xr)
+      r4_free(yr)
+      return conn_send_err(conn, 400, "invalid_request", "Mouse button must be left, right, or middle.")
+    }
+    let cc = jr_obj_get_i32_ci(body_obj, "clickCount", 1)
+    if cc < 1 || cc > 3 {
+      r4_free(xr)
+      r4_free(yr)
+      return conn_send_err(conn, 400, "invalid_request", "clickCount must be between 1 and 3.")
+    }
+    let jb = buf_new()
+    bp_lit(jb, "\"x\":") buf_push_str(jb, xr)
+    bp_lit(jb, ",\"y\":") buf_push_str(jb, yr)
+    bp_lit(jb, ",\"button\":")
+    if btn > 0 { jr_write_escaped_str(jb, btn) } else { bp_lit(jb, "\"left\"") }
+    bp_lit(jb, ",\"clickCount\":") buf_push_i32(jb, cc)
+    r4_free(xr)
+    r4_free(yr)
+    let op = op_new(OP_SIMPLE_OK, page)
+    r4_set32(op, 5, "click-at")
+    r4_set32(op, 6, buf_to_str(jb))
+    buf_free(jb)
+    return srv_start_op(conn, op)
+  }
+  if s_eq_lit(oper, "hover") != 0 {
+    let ref_s = jr_obj_get_str_ci(body_obj, "ref")
+    if ref_s <= 0 { return conn_send_err(conn, 400, "invalid_request", "ref is required.") }
+    let bref = arc_resolve_broker_ref(r4_get32(page, 7), ref_s)
+    if bref <= 0 { return conn_send_err(conn, 409, "stale_reference", "Stale element reference; capture a new snapshot.") }
+    let f = srv_field_str("reference", bref)
+    r4_free(bref)
+    let op = op_new(OP_SIMPLE_OK, page)
+    r4_set32(op, 5, "hover")
+    r4_set32(op, 6, f)
+    return srv_start_op(conn, op)
+  }
+  if s_eq_lit(oper, "route") != 0 {
+    let rules_n = jr_obj_get_ci_lit(body_obj, "rules")
+    let jb = buf_new()
+    bp_lit(jb, "\"rules\":")
+    if rules_n > 0 && jr_kind(rules_n) == JR_ARR { jr_write_val(jb, rules_n) } else { bp_lit(jb, "[]") }
+    let op = op_new(OP_SIMPLE_OK, page)
+    r4_set32(op, 5, "set-interception")
+    r4_set32(op, 6, buf_to_str(jb))
+    buf_free(jb)
+    return srv_start_op(conn, op)
+  }
+  if s_eq_lit(oper, "key") != 0 || s_eq_lit(oper, "press") != 0 {
+    let key_s = jr_obj_get_str_ci(body_obj, "key")
+    if key_s <= 0 || s_is_blank(key_s) != 0 {
+      return conn_send_err(conn, 400, "invalid_request", "key is required.")
+    }
+    let f = srv_field_str("key", key_s)
+    let op = op_new(OP_SIMPLE_OK, page)
+    r4_set32(op, 5, "press")
+    r4_set32(op, 6, f)
+    return srv_start_op(conn, op)
+  }
+  if s_eq_lit(oper, "type") != 0 {
+    let v = jr_obj_get_str_ci(body_obj, "value")
+    let f = if v > 0 { srv_field_str("text", v) } else {
+      let e = s_empty()
+      let r = srv_field_str("text", e)
+      r4_free(e)
+      r
+    }
+    let op = op_new(OP_SIMPLE_OK, page)
+    r4_set32(op, 5, "type")
+    r4_set32(op, 6, f)
+    return srv_start_op(conn, op)
+  }
+  if s_eq_lit(oper, "scroll") != 0 || s_eq_lit(oper, "mouse-wheel") != 0 {
+    let dx = srv_get_num_raw_ci(body_obj, "deltaX", "0")
+    let dy = srv_get_num_raw_ci(body_obj, "deltaY", "0")
+    if dx <= 0 || dy <= 0 {
+      if dx > 0 { r4_free(dx) }
+      if dy > 0 { r4_free(dy) }
+      return conn_send_err(conn, 400, "invalid_request", "deltaX and deltaY must be finite numbers.")
+    }
+    let jb = buf_new()
+    bp_lit(jb, "\"deltaX\":") buf_push_str(jb, dx)
+    bp_lit(jb, ",\"deltaY\":") buf_push_str(jb, dy)
+    r4_free(dx)
+    r4_free(dy)
+    let op = op_new(OP_SIMPLE_OK, page)
+    r4_set32(op, 5, "scroll")
+    r4_set32(op, 6, buf_to_str(jb))
+    buf_free(jb)
+    return srv_start_op(conn, op)
+  }
+  if s_eq_lit(oper, "upload") != 0 {
+    let ref_s = jr_obj_get_str_ci(body_obj, "ref")
+    if ref_s <= 0 { return conn_send_err(conn, 400, "invalid_request", "ref is required.") }
+    let mut up_path = jr_obj_get_str_ci(body_obj, "path")
+    if up_path <= 0 {
+      let pn = jr_obj_get_ci_lit(body_obj, "paths")
+      if pn > 0 && jr_kind(pn) == JR_ARR && jr_arr_len(pn) > 0 {
+        let first = jr_arr_get(pn, 0)
+        if jr_kind(first) == JR_STR { up_path = r4_get32(first, 1) }
+      }
+    }
+    if up_path <= 0 || s_is_blank(up_path) != 0 {
+      return conn_send_err(conn, 400, "invalid_request", "path is required.")
+    }
+    let full_p = arc_realpath(up_path)
+    if full_p <= 0 || io_file_exists(full_p) == 0 {
+      if full_p > 0 { r4_free(full_p) }
+      return conn_send_err(conn, 500, "engine_error", "Upload file was not found.")
+    }
+    let bref = arc_resolve_broker_ref(r4_get32(page, 7), ref_s)
+    if bref <= 0 {
+      r4_free(full_p)
+      return conn_send_err(conn, 409, "stale_reference", "Stale element reference; capture a new snapshot.")
+    }
+    let jb = buf_new()
+    bp_lit(jb, "\"reference\":") jr_write_escaped_str(jb, bref)
+    bp_lit(jb, ",\"paths\":[") jr_write_escaped_str(jb, full_p)
+    buf_push_byte(jb, 93)
+    r4_free(bref)
+    r4_free(full_p)
+    let op = op_new(OP_SIMPLE_OK, page)
+    r4_set32(op, 5, "upload")
+    r4_set32(op, 6, buf_to_str(jb))
+    buf_free(jb)
+    return srv_start_op(conn, op)
+  }
+  if s_eq_lit(oper, "navigate") != 0 {
+    let url = jr_obj_get_str_ci(body_obj, "url")
+    if url <= 0 || s_is_blank(url) != 0 {
+      return conn_send_err(conn, 400, "invalid_request", "url is required.")
+    }
+    if s_eq_lit(url, "about:blank") == 0 && opts_network_enabled(opts) == 0 {
+      return conn_send_err(conn, 501, "unsupported_operation", "Folio navigation requires an explicit HTTPS origin policy.")
+    }
+    let op = op_new(OP_NAVIGATE, page)
+    r4_set32(op, 5, s_clone(url))
+    r4_set32(op, 13, 0) // push
+    return srv_start_op(conn, op)
+  }
+  if s_eq_lit(oper, "back") != 0 {
+    let target = r4_get32(page, 10) - 1
+    if target < 0 { return conn_send_ok_json(conn) }
+    let op = op_new(OP_NAVIGATE, page)
+    r4_set32(op, 5, s_clone(vec_get(r4_get32(page, 8), target)))
+    let hh = vec_get(r4_get32(page, 9), target)
+    r4_set32(op, 6, if hh > 0 { s_clone(hh) } else { 0 })
+    r4_set32(op, 8, target)
+    r4_set32(op, 13, 1) // back
+    return srv_start_op(conn, op)
+  }
+  if s_eq_lit(oper, "forward") != 0 {
+    let target = r4_get32(page, 10) + 1
+    if target >= vec_len(r4_get32(page, 8)) { return conn_send_ok_json(conn) }
+    let op = op_new(OP_NAVIGATE, page)
+    r4_set32(op, 5, s_clone(vec_get(r4_get32(page, 8), target)))
+    let hh = vec_get(r4_get32(page, 9), target)
+    r4_set32(op, 6, if hh > 0 { s_clone(hh) } else { 0 })
+    r4_set32(op, 8, target)
+    r4_set32(op, 13, 2) // forward
+    return srv_start_op(conn, op)
+  }
+  if s_eq_lit(oper, "reload") != 0 {
+    let idx = r4_get32(page, 10)
+    if idx < 0 { return conn_send_ok_json(conn) }
+    let hh = vec_get(r4_get32(page, 9), idx)
+    let op = op_new(OP_NAVIGATE, page)
+    if hh > 0 {
+      r4_set32(op, 5, s_clone(vec_get(r4_get32(page, 8), idx)))
+      r4_set32(op, 6, s_clone(hh))
+    } else {
+      r4_set32(op, 5, s_clone(r4_get32(page, 5)))
+      r4_set32(op, 6, 0)
+    }
+    r4_set32(op, 13, 3) // reload
+    return srv_start_op(conn, op)
+  }
+  if s_eq_lit(oper, "click") != 0 {
+    let ref_s = jr_obj_get_str_ci(body_obj, "ref")
+    if ref_s <= 0 { return conn_send_err(conn, 400, "invalid_request", "ref is required.") }
+    let bref = arc_resolve_broker_ref(r4_get32(page, 7), ref_s)
+    if bref <= 0 { return conn_send_err(conn, 409, "stale_reference", "Stale element reference; capture a new snapshot.") }
+    let op = op_new(OP_CLICK, page)
+    r4_set32(op, 5, bref)
+    r4_set32(op, 6, s_clone(r4_get32(page, 5))) // prev_url
+    return srv_start_op(conn, op)
+  }
+  if s_eq_lit(oper, "fill") != 0 || s_eq_lit(oper, "select") != 0 {
+    let ref_s = jr_obj_get_str_ci(body_obj, "ref")
+    if ref_s <= 0 { return conn_send_err(conn, 400, "invalid_request", "ref is required.") }
+    let val_s = jr_obj_get_str_ci(body_obj, "value")
+    if val_s <= 0 { return conn_send_err(conn, 400, "invalid_request", "value is required.") }
+    let bref = arc_resolve_broker_ref(r4_get32(page, 7), ref_s)
+    if bref <= 0 { return conn_send_err(conn, 409, "stale_reference", "Stale element reference; capture a new snapshot.") }
+    let jb = buf_new()
+    bp_lit(jb, "\"reference\":") jr_write_escaped_str(jb, bref)
+    bp_lit(jb, ",\"value\":") jr_write_escaped_str(jb, val_s)
+    r4_free(bref)
+    let op = op_new(OP_SIMPLE_OK, page)
+    r4_set32(op, 5, s_clone(oper))
+    r4_set32(op, 6, buf_to_str(jb))
+    buf_free(jb)
+    return srv_start_op(conn, op)
+  }
+  return conn_send_err(conn, 404, "not_found", "The page operation was not found.")
+}
+
+//@needs clock, env, fs, heap, proc
+fn srv_route_request(srv: Int, conn: Int, req: Int) -> Int {
+  let opts = r4_get32(srv, 3)
+  let token = r4_get32(opts, 6)
+  let auth = http_req_header(req, "authorization")
+  if arc_check_bearer(token, auth) == 0 {
+    return conn_send_err(conn, 401, "unauthorized", "A valid bearer token is required.")
+  }
+  let origin = http_req_header(req, "origin")
+  if arc_check_origin(origin) == 0 {
+    return conn_send_err(conn, 403, "origin_forbidden", "The request origin is not loopback.")
+  }
+  if r4_get32(req, 9) == 2 {
+    return conn_send_err(conn, 400, "invalid_request", "request body is too large.")
+  }
+  let method = r4_get32(req, 0)
+  let path = r4_get32(req, 2)
+  if r4_get32(req, 8) != 0 && s_eq_lit(path, "/v1/events") != 0 {
+    return srv_handle_ws_upgrade(srv, conn, req)
+  }
+  if s_eq_lit(method, "GET") != 0 && s_eq_lit(path, "/v1/health") != 0 {
+    return srv_handle_health(srv, conn)
+  }
+  if s_eq_lit(method, "GET") != 0 && s_eq_lit(path, "/v1/tabs") != 0 {
+    return srv_handle_tabs(srv, conn)
+  }
+  if s_eq_lit(method, "POST") != 0 && s_eq_lit(path, "/v1/pages") != 0 {
+    return srv_handle_create_page(srv, conn, req)
+  }
+  let pair = r4_alloc(8)
+  if srv_split_page_path(path, pair) == 0 {
+    r4_free(pair)
+    return conn_send_err(conn, 404, "not_found", "The API route was not found.")
+  }
+  let pid = r4_get32(pair, 0)
+  let oper = r4_get32(pair, 1)
+  r4_free(pair)
+  let page = srv_find_page(srv, pid)
+  r4_free(pid)
+  if page <= 0 {
+    r4_free(oper)
+    return conn_send_err(conn, 404, "page_not_found", "The page does not exist.")
+  }
+  if s_eq_lit(method, "DELETE") != 0 && r4_len(oper) == 0 {
+    r4_free(oper)
+    return srv_handle_delete_page(srv, conn, page)
+  }
+  if s_eq_lit(method, "GET") != 0 && s_eq_lit(oper, "snapshot") != 0 {
+    r4_free(oper)
+    return srv_start_op(conn, op_new(OP_SNAPSHOT, page))
+  }
+  if s_eq_lit(method, "GET") != 0 && s_eq_lit(oper, "cookies") != 0 {
+    r4_free(oper)
+    return srv_start_op(conn, op_new(OP_GET_COOKIES, page))
+  }
+  if s_eq_lit(method, "GET") != 0 && s_eq_lit(oper, "storage") != 0 {
+    r4_free(oper)
+    return srv_start_op(conn, op_new(OP_EXPORT_STORAGE, page))
+  }
+  if s_eq_lit(method, "GET") != 0 && s_eq_lit(oper, "logs") != 0 {
+    r4_free(oper)
+    return srv_handle_logs(conn, page)
+  }
+  if s_eq_lit(method, "GET") != 0 && s_eq_lit(oper, "screenshot") != 0 {
+    r4_free(oper)
+    let fmt = http_query_get(r4_get32(req, 3), "format")
+    if fmt > 0 {
+      let is_jpeg = s_eq_lit(fmt, "jpeg")
+      r4_free(fmt)
+      if is_jpeg != 0 {
+        return conn_send_err(conn, 501, "unsupported_operation", "The Folio broker supports PNG screenshots.")
+      }
+    }
+    return srv_start_op(conn, op_new(OP_SCREENSHOT, page))
+  }
+  if s_eq_lit(method, "PUT") != 0 && (s_eq_lit(oper, "cookies") != 0 || s_eq_lit(oper, "storage") != 0) {
+    let body_h = r4_get32(req, 6)
+    if r4_len(body_h) == 0 || s_is_blank(body_h) != 0 {
+      r4_free(oper)
+      return conn_send_err(conn, 400, "invalid_request", "request body is required.")
+    }
+    let doc = jr_parse(body_h)
+    if jr_is_err(doc) != 0 {
+      jr_free(doc)
+      r4_free(oper)
+      return conn_send_err(conn, 400, "invalid_request", "Invalid JSON body.")
+    }
+    if s_eq_lit(oper, "cookies") != 0 {
+      r4_free(oper)
+      if jr_kind(doc) != JR_ARR {
+        jr_free(doc)
+        return conn_send_err(conn, 400, "invalid_request", "cookies must be an array.")
+      }
+      let arr_json = jr_stringify(doc)
+      jr_free(doc)
+      let op = op_new(OP_SET_COOKIES, page)
+      r4_set32(op, 5, arr_json)
+      return srv_start_op(conn, op)
+    }
+    r4_free(oper)
+    srv_parse_storage_restore_op(conn, page, doc)
+    jr_free(doc)
+    return 0
+  }
+  if s_eq_lit(method, "POST") == 0 {
+    r4_free(oper)
+    return conn_send_err(conn, 405, "method_not_allowed", "The method is not supported for this page route.")
+  }
+  let body_h = r4_get32(req, 6)
+  let mut doc = 0
+  if r4_len(body_h) > 0 && s_is_blank(body_h) == 0 {
+    doc = jr_parse(body_h)
+    if jr_is_err(doc) != 0 {
+      jr_free(doc)
+      r4_free(oper)
+      return conn_send_err(conn, 400, "invalid_request", "Invalid JSON body.")
+    }
+  }
+  srv_dispatch_page_post(srv, conn, page, oper, doc)
+  if doc > 0 { jr_free(doc) }
+  r4_free(oper)
+  return 0
+}
+
+// --- Async Op State Machine Stepper ---
+
+//@needs heap
+fn srv_send_on_page(op: Int, page: Int, cmd_lit: Int, fields_or_0: Int) -> Int {
+  let rid = page_send_req(page, cmd_lit, fields_or_0)
+  r4_set32(op, 3, rid)
+  return rid
+}
+
+// Consume reply when page's pending_req_id matches op.await_rid and pending_state != 0.
+// Returns: 0 (still waiting), -1 (failed/dead -> response already sent), or parsed JR_OBJ doc (caller must jr_free + page_clear_pending already done).
+//@needs clock, heap, proc
+fn srv_take_reply(conn: Int, op: Int, page: Int) -> Int {
+  let wait_rid = r4_get32(op, 3)
+  if wait_rid == 0 || r4_get32(page, 13) != wait_rid { return 0 }
+  let st = r4_get32(page, 17)
+  if st == 0 { return 0 }
+  if st == 2 {
+    let msg = r4_get32(page, 19)
+    let resp = http_build_error_resp(409, "operation_failed", if msg > 0 { msg } else { "Folio broker closed its response stream." })
+    page_clear_pending(page)
+    r4_set32(op, 3, 0)
+    op_free(op)
+    r4_set32(conn, 11, 0)
+    conn_send_resp(conn, resp)
+    return -1
+  }
+  if st == 3 {
+    let msg = r4_get32(page, 19)
+    let resp = http_build_error_resp(408, "timeout", if msg > 0 { msg } else { "Folio broker request timed out." })
+    page_clear_pending(page)
+    r4_set32(op, 3, 0)
+    op_free(op)
+    r4_set32(conn, 11, 0)
+    conn_send_resp(conn, resp)
+    return -1
+  }
+  let raw = r4_get32(page, 16)
+  r4_set32(page, 16, 0)
+  page_clear_pending(page)
+  r4_set32(op, 3, 0)
+  let doc = jr_parse(raw)
+  r4_free(raw)
+  if jr_is_err(doc) != 0 {
+    jr_free(doc)
+    op_free(op)
+    r4_set32(conn, 11, 0)
+    conn_send_err(conn, 500, "engine_error", "Folio broker returned invalid JSON.")
+    return -1
+  }
+  return doc
+}
+
+//@needs clock, heap, proc
+fn srv_fail_op_berr(conn: Int, op: Int, berr: Int) -> Int {
+  op_free(op)
+  r4_set32(conn, 11, 0)
+  return conn_send_berr(conn, berr)
+}
+
+//@needs clock, heap, proc
+fn srv_fail_op_err(conn: Int, op: Int, status: Int, code_lit: Int, msg_lit: Int) -> Int {
+  op_free(op)
+  r4_set32(conn, 11, 0)
+  return conn_send_err(conn, status, code_lit, msg_lit)
+}
+
+//@needs clock, heap, proc
+fn srv_finish_op_resp(conn: Int, op: Int, resp_h: Int) -> Int {
+  op_free(op)
+  r4_set32(conn, 11, 0)
+  return conn_send_resp(conn, resp_h)
+}
+
+//@needs clock, heap, proc
+fn srv_build_url_fields(url_h: Int) -> Int {
+  return srv_field_str("url", url_h)
+}
+
+//@needs clock, heap, proc
+fn srv_build_load_fields(html_h: Int) -> Int {
+  let b = buf_with_cap(r4_len(html_h) + 48)
+  bp_lit(b, "\"html\":")
+  jr_write_escaped_str(b, html_h)
+  bp_lit(b, ",\"urlLabel\":\"about:blank\"")
+  let out = buf_to_str(b)
+  buf_free(b)
+  return out
+}
+
+//@needs clock, heap, proc
+fn srv_build_cookies_fields(page: Int, arr_json: Int) -> Int {
+  let b = buf_new()
+  bp_lit(b, "\"cookies\":")
+  buf_push_str(b, arr_json)
+  bp_lit(b, ",\"url\":")
+  let cur_url = r4_get32(page, 5)
+  if s_eq_lit(cur_url, "about:blank") != 0 {
+    bp_lit(b, "null")
+  } else {
+    jr_write_escaped_str(b, cur_url)
+  }
+  let out = buf_to_str(b)
+  buf_free(b)
+  return out
+}
+
+//@needs clock, env, fs, heap, proc
+fn srv_step_create_page(srv: Int, conn: Int, op: Int, page: Int) -> Int {
+  let opts = r4_get32(srv, 3)
+  let step = r4_get32(op, 1)
+  if step == 0 {
+    if r4_get32(page, 13) != 0 { return 0 }
+    r4_set32(op, 1, 1)
+    srv_send_on_page(op, page, "hello", 0)
+    return 0
+  }
+  if step == 1 {
+    let doc = srv_take_reply(conn, op, page)
+    if doc <= 0 { return 0 }
+    let herr = broker_validate_hello(doc, opts_network_enabled(opts))
+    jr_free(doc)
+    if herr != 0 { return srv_fail_op_berr(conn, op, herr) }
+    let html_s = r4_get32(op, 6)
+    let url_s = r4_get32(op, 5)
+    if html_s <= 0 {
+      let cjson = broker_load_profile_cookies_json(opts)
+      if cjson > 0 {
+        let cf = srv_build_cookies_fields(page, cjson)
+        r4_free(cjson)
+        r4_set32(op, 1, 2)
+        srv_send_on_page(op, page, "set-cookies", cf)
+        r4_free(cf)
+        return 0
+      }
+      if url_s > 0 && s_eq_lit(url_s, "about:blank") == 0 {
+        if opts_network_enabled(opts) == 0 {
+          return srv_fail_op_err(conn, op, 501, "unsupported_operation", "Folio navigation requires an explicit HTTPS origin policy.")
+        }
+        let uf = srv_build_url_fields(url_s)
+        r4_set32(op, 1, 3)
+        srv_send_on_page(op, page, "navigate", uf)
+        r4_free(uf)
+        return 0
+      }
+    }
+    let body_html = if html_s > 0 { s_clone(html_s) } else { broker_blank_html() }
+    let lf = srv_build_load_fields(body_html)
+    r4_free(body_html)
+    r4_set32(op, 1, 3)
+    srv_send_on_page(op, page, "load", lf)
+    r4_free(lf)
+    return 0
+  }
+  if step == 2 {
+    let doc = srv_take_reply(conn, op, page)
+    if doc <= 0 { return 0 }
+    // Profile cookie restoration best-effort error check (match C# throwing on broker refusal)
+    let err = broker_check_ok(doc)
+    jr_free(doc)
+    if err != 0 { return srv_fail_op_berr(conn, op, err) }
+    let url_s = r4_get32(op, 5)
+    if url_s > 0 && s_eq_lit(url_s, "about:blank") == 0 {
+      if opts_network_enabled(opts) == 0 {
+        return srv_fail_op_err(conn, op, 501, "unsupported_operation", "Folio navigation requires an explicit HTTPS origin policy.")
+      }
+      let uf = srv_build_url_fields(url_s)
+      r4_set32(op, 1, 3)
+      srv_send_on_page(op, page, "navigate", uf)
+      r4_free(uf)
+      return 0
+    }
+    let bhtml = broker_blank_html()
+    let lf = srv_build_load_fields(bhtml)
+    r4_free(bhtml)
+    r4_set32(op, 1, 3)
+    srv_send_on_page(op, page, "load", lf)
+    r4_free(lf)
+    return 0
+  }
+  if step == 3 {
+    let doc = srv_take_reply(conn, op, page)
+    if doc <= 0 { return 0 }
+    let err = broker_check_ok(doc)
+    if err != 0 {
+      jr_free(doc)
+      return srv_fail_op_berr(conn, op, err)
+    }
+    let html_s = r4_get32(op, 6)
+    let url_s = r4_get32(op, 5)
+    let is_blank = if html_s > 0 || url_s <= 0 || s_eq_lit(url_s, "about:blank") != 0 { 1 } else { 0 }
+    if is_blank != 0 {
+      page_set_url(page, "about:blank")
+      let bhtml = if html_s > 0 { html_s } else { 0 }
+      page_history_commit(page, "about:blank", bhtml, 0)
+    } else {
+      let un = jr_obj_get_lit(doc, "url")
+      if un > 0 && jr_kind(un) == JR_STR {
+        page_set_url(page, r4_get32(un, 1))
+      } else {
+        page_set_url(page, url_s)
+      }
+      page_history_commit(page, r4_get32(page, 5), 0, 0)
+    }
+    page_rotate_ref_prefix(page)
+    jr_free(doc)
+    r4_set32(op, 1, 4)
+    srv_send_on_page(op, page, "snapshot", 0)
+    return 0
+  }
+  if step == 4 {
+    let doc = srv_take_reply(conn, op, page)
+    if doc <= 0 { return 0 }
+    let err = broker_check_ok(doc)
+    if err != 0 {
+      jr_free(doc)
+      return srv_fail_op_berr(conn, op, err)
+    }
+    broker_update_meta_from_snapshot(page, doc)
+    jr_free(doc)
+    // Commit page into server
+    r4_set32(op, 4, 0)
+    vec_push(r4_get32(srv, 4), page)
+    let b = buf_new()
+    bp_lit(b, "{\"pageId\":")
+    jr_write_escaped_str(b, r4_get32(page, 0))
+    bp_lit(b, ",\"url\":")
+    jr_write_escaped_str(b, r4_get32(page, 5))
+    buf_push_byte(b, 125)
+    let json = buf_to_str(b)
+    buf_free(b)
+    let r = http_build_json_resp(201, json)
+    r4_free(json)
+    return srv_finish_op_resp(conn, op, r)
+  }
+  return 0
+}
+
+//@needs clock, heap, proc
+fn srv_step_eval_like(conn: Int, op: Int, page: Int) -> Int {
+  let step = r4_get32(op, 1)
+  if step == 0 {
+    if r4_get32(page, 13) != 0 { return 0 }
+    let wrapped = srv_wrap_eval_expr(r4_get32(op, 5))
+    let f = srv_field_str("expression", wrapped)
+    r4_free(wrapped)
+    r4_set32(op, 1, 1)
+    srv_send_on_page(op, page, "evaluate", f)
+    r4_free(f)
+    return 0
+  }
+  if step == 1 {
+    let doc = srv_take_reply(conn, op, page)
+    if doc <= 0 { return 0 }
+    let err = broker_check_ok(doc)
+    if err != 0 {
+      let msg = r4_get32(err, 2)
+      if broker_is_syntax_error(msg) != 0 {
+        berr_free(err)
+        jr_free(doc)
+        let f = srv_field_str("expression", r4_get32(op, 5))
+        r4_set32(op, 1, 2)
+        srv_send_on_page(op, page, "evaluate", f)
+        r4_free(f)
+        return 0
+      }
+      jr_free(doc)
+      return srv_fail_op_berr(conn, op, err)
+    }
+    let vn = jr_obj_get_lit(doc, "value")
+    let mut out_json = 0
+    if vn > 0 && jr_kind(vn) == JR_STR {
+      let inner = jr_parse(r4_get32(vn, 1))
+      if jr_is_err(inner) == 0 && jr_kind(inner) == JR_OBJ {
+        let iv = jr_obj_get_lit(inner, "value")
+        out_json = if iv > 0 { jr_stringify(iv) } else { "null" }
+      } else {
+        out_json = "null"
+      }
+      jr_free(inner)
+    } else {
+      out_json = "null"
+    }
+    jr_free(doc)
+    let r = http_build_json_resp(200, out_json)
+    r4_free(out_json)
+    return srv_finish_op_resp(conn, op, r)
+  }
+  if step == 2 {
+    let doc = srv_take_reply(conn, op, page)
+    if doc <= 0 { return 0 }
+    let err = broker_check_ok(doc)
+    if err != 0 {
+      jr_free(doc)
+      return srv_fail_op_berr(conn, op, err)
+    }
+    let vn = jr_obj_get_lit(doc, "value")
+    let out_json = if vn > 0 && jr_kind(vn) == JR_STR { jr_quote_str(r4_get32(vn, 1)) } else { "null" }
+    jr_free(doc)
+    let r = http_build_json_resp(200, out_json)
+    r4_free(out_json)
+    return srv_finish_op_resp(conn, op, r)
+  }
+  return 0
+}
+
+//@needs clock, heap, proc
+fn srv_step_wait_poll(conn: Int, op: Int, page: Int) -> Int {
+  let step = r4_get32(op, 1)
+  let now = ev_now_ms()
+  if step == 0 {
+    if u_elapsed_ms(r4_get32(op, 10), now) >= r4_get32(op, 12) {
+      return srv_fail_op_err(conn, op, 408, "timeout", "Wait condition timed out.")
+    }
+    if now < r4_get32(op, 11) && u_elapsed_ms(now, r4_get32(op, 11)) <= 1000 {
+      return 0
+    }
+    if r4_get32(page, 13) != 0 { return 0 }
+    let wrapped = srv_wrap_eval_expr(r4_get32(op, 5))
+    let f = srv_field_str("expression", wrapped)
+    r4_free(wrapped)
+    r4_set32(op, 1, 1)
+    srv_send_on_page(op, page, "evaluate", f)
+    r4_free(f)
+    return 0
+  }
+  if step == 1 {
+    let doc = srv_take_reply(conn, op, page)
+    if doc <= 0 { return 0 }
+    let err = broker_check_ok(doc)
+    if err != 0 {
+      jr_free(doc)
+      return srv_fail_op_berr(conn, op, err)
+    }
+    let vn = jr_obj_get_lit(doc, "value")
+    let mut matched = 0
+    if vn > 0 && jr_kind(vn) == JR_STR {
+      let inner = jr_parse(r4_get32(vn, 1))
+      if jr_is_err(inner) == 0 && jr_kind(inner) == JR_OBJ {
+        let iv = jr_obj_get_lit(inner, "value")
+        if iv > 0 && jr_kind(iv) == JR_BOOL && r4_get32(iv, 1) != 0 {
+          matched = 1
+        }
+      }
+      jr_free(inner)
+    }
+    jr_free(doc)
+    if matched != 0 {
+      let j = "{\"ok\":true}"
+      let r = http_build_json_resp(200, j)
+      r4_free(j)
+      return srv_finish_op_resp(conn, op, r)
+    }
+    if u_elapsed_ms(r4_get32(op, 10), ev_now_ms()) >= r4_get32(op, 12) {
+      return srv_fail_op_err(conn, op, 408, "timeout", "Wait condition timed out.")
+    }
+    r4_set32(op, 1, 0)
+    r4_set32(op, 11, (ev_now_ms() + 50) & 0x7fffffff)
+    return 0
+  }
+  return 0
+}
+
+//@needs clock, env, fs, heap, proc
+fn srv_step_op(srv: Int, conn: Int, op: Int) -> Int {
+  let kind = r4_get32(op, 0)
+  let page = r4_get32(op, 2)
+  let step = r4_get32(op, 1)
+
+  if kind == OP_CREATE_PAGE { return srv_step_create_page(srv, conn, op, page) }
+  if kind == OP_EVALUATE { return srv_step_eval_like(conn, op, page) }
+  if kind == OP_WAIT_POLL { return srv_step_wait_poll(conn, op, page) }
+
+  if kind == OP_SNAPSHOT {
+    if step == 0 {
+      if r4_get32(page, 13) != 0 { return 0 }
+      r4_set32(op, 1, 1)
+      srv_send_on_page(op, page, "snapshot", 0)
+      return 0
+    }
+    let doc = srv_take_reply(conn, op, page)
+    if doc <= 0 { return 0 }
+    let err = broker_check_ok(doc)
+    if err != 0 { jr_free(doc) return srv_fail_op_berr(conn, op, err) }
+    let snap = broker_rewrite_snapshot(page, doc)
+    jr_free(doc)
+    if snap <= 0 { return srv_fail_op_err(conn, op, 409, "operation_failed", "Folio broker did not return a page snapshot.") }
+    let r = http_build_json_resp(200, snap)
+    r4_free(snap)
+    return srv_finish_op_resp(conn, op, r)
+  }
+
+  if kind == OP_NAVIGATE {
+    if step == 0 {
+      if r4_get32(page, 13) != 0 { return 0 }
+      let url_s = r4_get32(op, 5)
+      let html_s = r4_get32(op, 6)
+      r4_set32(op, 1, 1)
+      if s_eq_lit(url_s, "about:blank") != 0 {
+        let bh = if html_s > 0 { s_clone(html_s) } else { broker_blank_html() }
+        let lf = srv_build_load_fields(bh)
+        r4_free(bh)
+        srv_send_on_page(op, page, "load", lf)
+        r4_free(lf)
+      } else {
+        let uf = srv_build_url_fields(url_s)
+        srv_send_on_page(op, page, "navigate", uf)
+        r4_free(uf)
+      }
+      return 0
+    }
+    if step == 1 {
+      let doc = srv_take_reply(conn, op, page)
+      if doc <= 0 { return 0 }
+      let err = broker_check_ok(doc)
+      if err != 0 { jr_free(doc) return srv_fail_op_berr(conn, op, err) }
+      let url_s = r4_get32(op, 5)
+      if s_eq_lit(url_s, "about:blank") != 0 {
+        page_set_url(page, "about:blank")
+      } else {
+        let un = jr_obj_get_lit(doc, "url")
+        if un > 0 && jr_kind(un) == JR_STR { page_set_url(page, r4_get32(un, 1)) }
+        else { page_set_url(page, url_s) }
+      }
+      page_rotate_ref_prefix(page)
+      let hmode = r4_get32(op, 13)
+      if hmode == 0 {
+        page_history_commit(page, url_s, r4_get32(op, 6), 0)
+      } else if hmode == 1 || hmode == 2 {
+        r4_set32(page, 10, r4_get32(op, 8))
+      }
+      jr_free(doc)
+      r4_set32(op, 1, 2)
+      srv_send_on_page(op, page, "snapshot", 0)
+      return 0
+    }
+    let doc = srv_take_reply(conn, op, page)
+    if doc <= 0 { return 0 }
+    let err = broker_check_ok(doc)
+    if err != 0 { jr_free(doc) return srv_fail_op_berr(conn, op, err) }
+    broker_update_meta_from_snapshot(page, doc)
+    jr_free(doc)
+    let j = "{\"ok\":true}"
+    let r = http_build_json_resp(200, j)
+    r4_free(j)
+    return srv_finish_op_resp(conn, op, r)
+  }
+
+  if kind == OP_CLICK {
+    if step == 0 {
+      if r4_get32(page, 13) != 0 { return 0 }
+      let f = srv_field_str("reference", r4_get32(op, 5))
+      r4_set32(op, 1, 1)
+      srv_send_on_page(op, page, "click", f)
+      r4_free(f)
+      return 0
+    }
+    if step == 1 {
+      let doc = srv_take_reply(conn, op, page)
+      if doc <= 0 { return 0 }
+      let err = broker_check_ok(doc)
+      jr_free(doc)
+      if err != 0 { return srv_fail_op_berr(conn, op, err) }
+      r4_set32(op, 1, 2)
+      srv_send_on_page(op, page, "snapshot", 0)
+      return 0
+    }
+    let doc = srv_take_reply(conn, op, page)
+    if doc <= 0 { return 0 }
+    let err = broker_check_ok(doc)
+    if err != 0 { jr_free(doc) return srv_fail_op_berr(conn, op, err) }
+    broker_update_meta_from_snapshot(page, doc)
+    jr_free(doc)
+    if str_eq(r4_get32(op, 6), r4_get32(page, 5)) == 0 {
+      page_rotate_ref_prefix(page)
+      page_history_commit(page, r4_get32(page, 5), 0, 0)
+    }
+    let j = "{\"ok\":true}"
+    let r = http_build_json_resp(200, j)
+    r4_free(j)
+    return srv_finish_op_resp(conn, op, r)
+  }
+
+  if kind == OP_SIMPLE_OK {
+    if step == 0 {
+      if r4_get32(page, 13) != 0 { return 0 }
+      let cmd = s_clone(r4_get32(op, 5))
+      r4_set32(op, 1, 1)
+      srv_send_on_page(op, page, cmd, r4_get32(op, 6))
+      return 0
+    }
+    let doc = srv_take_reply(conn, op, page)
+    if doc <= 0 { return 0 }
+    let err = broker_check_ok(doc)
+    jr_free(doc)
+    if err != 0 { return srv_fail_op_berr(conn, op, err) }
+    let j = "{\"ok\":true}"
+    let r = http_build_json_resp(200, j)
+    r4_free(j)
+    return srv_finish_op_resp(conn, op, r)
+  }
+
+  if kind == OP_WAIT_IDLE {
+    if step == 0 {
+      if r4_get32(page, 13) != 0 { return 0 }
+      let jb = buf_new()
+      bp_lit(jb, "\"timeoutMs\":")
+      buf_push_i32(jb, r4_get32(op, 12))
+      let f = buf_to_str(jb)
+      buf_free(jb)
+      r4_set32(op, 1, 1)
+      srv_send_on_page(op, page, "wait-network-idle", f)
+      r4_free(f)
+      return 0
+    }
+    let doc = srv_take_reply(conn, op, page)
+    if doc <= 0 { return 0 }
+    let err = broker_check_ok(doc)
+    jr_free(doc)
+    if err != 0 { return srv_fail_op_berr(conn, op, err) }
+    let j = "{\"ok\":true}"
+    let r = http_build_json_resp(200, j)
+    r4_free(j)
+    return srv_finish_op_resp(conn, op, r)
+  }
+
+  if kind == OP_GET_COOKIES {
+    if step == 0 {
+      if r4_get32(page, 13) != 0 { return 0 }
+      let cur_url = r4_get32(page, 5)
+      let f = if s_eq_lit(cur_url, "about:blank") != 0 {
+        "\"url\":null"
+      } else {
+        srv_field_str("url", cur_url)
+      }
+      r4_set32(op, 1, 1)
+      srv_send_on_page(op, page, "get-cookies", f)
+      r4_free(f)
+      return 0
+    }
+    let doc = srv_take_reply(conn, op, page)
+    if doc <= 0 { return 0 }
+    let err = broker_check_ok(doc)
+    if err != 0 { jr_free(doc) return srv_fail_op_berr(conn, op, err) }
+    let cn = jr_obj_get_lit(doc, "cookies")
+    let jb = buf_new()
+    bp_lit(jb, "{\"cookies\":")
+    if cn > 0 { jr_write_val(jb, cn) } else { bp_lit(jb, "[]") }
+    buf_push_byte(jb, 125)
+    let json = buf_to_str(jb)
+    buf_free(jb)
+    jr_free(doc)
+    let r = http_build_json_resp(200, json)
+    r4_free(json)
+    return srv_finish_op_resp(conn, op, r)
+  }
+
+  if kind == OP_SET_COOKIES {
+    if step == 0 {
+      if r4_get32(page, 13) != 0 { return 0 }
+      let f = srv_build_cookies_fields(page, r4_get32(op, 5))
+      r4_set32(op, 1, 1)
+      srv_send_on_page(op, page, "set-cookies", f)
+      r4_free(f)
+      return 0
+    }
+    let doc = srv_take_reply(conn, op, page)
+    if doc <= 0 { return 0 }
+    let err = broker_check_ok(doc)
+    jr_free(doc)
+    if err != 0 { return srv_fail_op_berr(conn, op, err) }
+    let j = "{\"ok\":true}"
+    let r = http_build_json_resp(200, j)
+    r4_free(j)
+    return srv_finish_op_resp(conn, op, r)
+  }
+
+  if kind == OP_EXPORT_STORAGE {
+    if step == 0 {
+      if r4_get32(page, 13) != 0 { return 0 }
+      let js = "(()=>{const e=s=>{const p=[];for(let i=0;i<s.length;i++){const k=s.key(i);if(k!==null)p.push([k,s.getItem(k)]);}return Object.fromEntries(p);};return{origin:location.origin,local:e(localStorage),session:e(sessionStorage)};})()"
+      let wrapped = srv_wrap_eval_expr(js)
+      r4_free(js)
+      let f = srv_field_str("expression", wrapped)
+      r4_free(wrapped)
+      r4_set32(op, 1, 1)
+      srv_send_on_page(op, page, "evaluate", f)
+      r4_free(f)
+      return 0
+    }
+    let doc = srv_take_reply(conn, op, page)
+    if doc <= 0 { return 0 }
+    let err = broker_check_ok(doc)
+    if err != 0 { jr_free(doc) return srv_fail_op_berr(conn, op, err) }
+    let vn = jr_obj_get_lit(doc, "value")
+    let jb = buf_new()
+    if vn > 0 && jr_kind(vn) == JR_STR {
+      let inner = jr_parse(r4_get32(vn, 1))
+      let iv = if jr_is_err(inner) == 0 && jr_kind(inner) == JR_OBJ { jr_obj_get_lit(inner, "value") } else { 0 }
+      let on = if iv > 0 && jr_kind(iv) == JR_OBJ { jr_obj_get_lit(iv, "origin") } else { 0 }
+      let ln = if iv > 0 && jr_kind(iv) == JR_OBJ { jr_obj_get_lit(iv, "local") } else { 0 }
+      let sn = if iv > 0 && jr_kind(iv) == JR_OBJ { jr_obj_get_lit(iv, "session") } else { 0 }
+      bp_lit(jb, "{\"origin\":")
+      if on > 0 && jr_kind(on) == JR_STR { jr_write_escaped_str(jb, r4_get32(on, 1)) } else { bp_lit(jb, "\"\"") }
+      bp_lit(jb, ",\"localStorage\":")
+      if ln > 0 && jr_kind(ln) == JR_OBJ { jr_write_val(jb, ln) } else { bp_lit(jb, "{}") }
+      bp_lit(jb, ",\"sessionStorage\":")
+      if sn > 0 && jr_kind(sn) == JR_OBJ { jr_write_val(jb, sn) } else { bp_lit(jb, "{}") }
+      bp_lit(jb, ",\"cookies\":[]}")
+      jr_free(inner)
+    } else {
+      bp_lit(jb, "{\"origin\":\"\",\"localStorage\":{},\"sessionStorage\":{},\"cookies\":[]}")
+    }
+    jr_free(doc)
+    let json = buf_to_str(jb)
+    buf_free(jb)
+    let r = http_build_json_resp(200, json)
+    r4_free(json)
+    return srv_finish_op_resp(conn, op, r)
+  }
+
+  if kind == OP_RESTORE_STORAGE {
+    if step == 0 {
+      if r4_get32(page, 13) != 0 { return 0 }
+      let wrapped = srv_wrap_eval_expr(r4_get32(op, 5))
+      let f = srv_field_str("expression", wrapped)
+      r4_free(wrapped)
+      r4_set32(op, 1, 1)
+      srv_send_on_page(op, page, "evaluate", f)
+      r4_free(f)
+      return 0
+    }
+    let doc = srv_take_reply(conn, op, page)
+    if doc <= 0 { return 0 }
+    let err = broker_check_ok(doc)
+    if err != 0 { jr_free(doc) return srv_fail_op_berr(conn, op, err) }
+    let vn = jr_obj_get_lit(doc, "value")
+    let mut restored = -1
+    if vn > 0 && jr_kind(vn) == JR_STR {
+      let inner = jr_parse(r4_get32(vn, 1))
+      if jr_is_err(inner) == 0 && jr_kind(inner) == JR_OBJ {
+        let iv = jr_obj_get_lit(inner, "value")
+        if iv > 0 && jr_kind(iv) == JR_BOOL {
+          restored = r4_get32(iv, 1)
+        }
+      }
+      jr_free(inner)
+    }
+    jr_free(doc)
+    if restored == 0 {
+      return srv_fail_op_err(conn, op, 400, "invalid_request", "Navigate to the storage state's origin before restoring it.")
+    }
+    if restored != 1 {
+      return srv_fail_op_err(conn, op, 409, "operation_failed", "Folio did not confirm storage restoration.")
+    }
+    let j = "{\"ok\":true}"
+    let r = http_build_json_resp(200, j)
+    r4_free(j)
+    return srv_finish_op_resp(conn, op, r)
+  }
+
+  if kind == OP_SCREENSHOT {
+    if step == 0 {
+      if r4_get32(page, 13) != 0 { return 0 }
+      r4_set32(op, 1, 1)
+      srv_send_on_page(op, page, "screenshot", 0)
+      return 0
+    }
+    let doc = srv_take_reply(conn, op, page)
+    if doc <= 0 { return 0 }
+    let err = broker_check_ok(doc)
+    if err != 0 { jr_free(doc) return srv_fail_op_berr(conn, op, err) }
+    let mime_n = jr_obj_get_lit(doc, "mimeType")
+    let data_n = jr_obj_get_lit(doc, "data")
+    let mut png = -1
+    if mime_n > 0 && jr_kind(mime_n) == JR_STR && s_eq_lit(r4_get32(mime_n, 1), "image/png") != 0 {
+      if data_n > 0 && jr_kind(data_n) == JR_STR {
+        let dec = arc_b64_decode(r4_get32(data_n, 1))
+        if dec > 0 && arc_is_png_bytes(dec) != 0 {
+          png = dec
+        } else if dec > 0 {
+          r4_free(dec)
+        }
+      }
+    }
+    jr_free(doc)
+    if png <= 0 {
+      return srv_fail_op_err(conn, op, 409, "operation_failed", "Folio broker returned an invalid PNG screenshot.")
+    }
+    let r = http_build_bytes_resp("image/png", png)
+    r4_free(png)
+    return srv_finish_op_resp(conn, op, r)
+  }
+  return 0
+}
+
+// --- Connection I/O Handlers ---
+
+//@needs heap
+fn srv_flush_tx(srv: Int, conn: Int) -> Int {
+  let fd = r4_get32(conn, 0)
+  let tx = r4_get32(conn, 3)
+  let off = r4_get32(conn, 4)
+  let total = buf_len(tx)
+  if off >= total {
+    buf_clear(tx)
+    r4_set32(conn, 4, 0)
+    if r4_get32(conn, 12) != 0 || r4_get32(conn, 10) != 0 {
+      r4_set32(conn, 1, CONN_DEAD)
+    }
+    return 0
+  }
+  let raw = r4_get32(tx, 0)
+  let sent = ev_write_all_nb(fd, raw, off, total - off)
+  if sent == -2 {
+    r4_set32(conn, 1, CONN_DEAD)
+    return -1
+  }
+  if sent > 0 {
+    let next_off = off + sent
+    if next_off >= total {
+      buf_clear(tx)
+      r4_set32(conn, 4, 0)
+      if r4_get32(conn, 12) != 0 || r4_get32(conn, 10) != 0 {
+        r4_set32(conn, 1, CONN_DEAD)
+      }
+    } else {
+      r4_set32(conn, 4, next_off)
+    }
+  }
+  srv_update_watch(srv, conn)
+  return 0
+}
+
+//@needs clock, env, fs, heap, proc
+fn srv_process_conn_rx(srv: Int, conn: Int) -> Int {
+  let fd = r4_get32(conn, 0)
+  let rx = r4_get32(conn, 2)
+  let tmp = r4_alloc(16384)
+  let mut iter = 0
+  while iter < 16 {
+    let n = ev_read(fd, tmp, 0, 16384)
+    if n == 0 {
+      r4_free(tmp)
+      r4_set32(conn, 1, CONN_DEAD)
+      return -1
+    }
+    if n == -1 { break }
+    if n < -1 {
+      r4_free(tmp)
+      r4_set32(conn, 1, CONN_DEAD)
+      return -1
+    }
+    buf_push_slice(rx, tmp, 0, n)
+    iter = iter + 1
+  }
+  r4_free(tmp)
+
+  let kind = r4_get32(conn, 1)
+  if kind == CONN_HTTP_READ {
+    // Use generous 8 MiB limit for actions; POST /v1/pages enforces 2 MiB below!
+    let req = http_try_parse_req(rx, MAX_ACTION_BODY_BYTES)
+    if req == 0 { return 0 }
+    if req < 0 {
+      return conn_send_err(conn, 400, "invalid_request", "Malformed HTTP request.")
+    }
+    if r4_get32(req, 9) == 0 && s_eq_lit(r4_get32(req, 0), "POST") != 0 && s_eq_lit(r4_get32(req, 2), "/v1/pages") != 0 {
+      if r4_len(r4_get32(req, 6)) > MAX_CREATE_BODY_BYTES {
+        r4_set32(req, 9, 2)
+      }
+    }
+    buf_drop_prefix(rx, r4_get32(req, 7))
+    srv_route_request(srv, conn, req)
+    http_req_free(req)
+    return 0
+  }
+  if kind == CONN_WS {
+    while 1 == 1 {
+      let f = ws_try_decode_client_frame(rx)
+      if f == 0 { break }
+      if f < 0 {
+        r4_set32(conn, 1, CONN_DEAD)
+        return -1
+      }
+      let op = r4_get32(f, 0)
+      let pay = r4_get32(f, 2)
+      if op == WS_OP_CLOSE {
+        if r4_get32(conn, 10) == 0 {
+          let cf = ws_encode_close_frame(1000, "closed")
+          conn_queue_bytes(conn, cf)
+          r4_free(cf)
+          r4_set32(conn, 10, 1)
+          conn_detach_ws(conn)
+        }
+        ws_frame_free(f)
+        break
+      }
+      if op == WS_OP_PING {
+        let pf = ws_encode_server_frame(WS_OP_PONG, pay)
+        conn_queue_bytes(conn, pf)
+        r4_free(pf)
+      }
+      ws_frame_free(f)
+    }
+  }
+  return 0
+}
+
+//@needs heap
+fn srv_drain_ws_queues(srv: Int) -> Int {
+  let conns = r4_get32(srv, 5)
+  let mut i = 0
+  while i < vec_len(conns) {
+    let c = vec_get(conns, i)
+    if r4_get32(c, 1) == CONN_WS {
+      if r4_get32(c, 9) != 0 && r4_get32(c, 10) == 0 {
+        let cf = ws_encode_close_frame(1011, "event stream overflow")
+        conn_queue_bytes(c, cf)
+        r4_free(cf)
+        r4_set32(c, 10, 1)
+        conn_detach_ws(c)
+      } else if r4_get32(c, 10) == 0 {
+        let q = r4_get32(c, 8)
+        let mut qi = 0
+        while qi < vec_len(q) {
+          let msg = vec_get(q, qi)
+          let frame = ws_encode_server_frame(WS_OP_TEXT, msg)
+          conn_queue_bytes(c, frame)
+          r4_free(frame)
+          r4_free(msg)
+          qi = qi + 1
+        }
+        vec_clear(q)
+      }
+      srv_flush_tx(srv, c)
+    }
+    i = i + 1
+  }
+  return 0
+}
+
+//@needs heap
+fn srv_find_conn_by_fd(srv: Int, fd_h: Int) -> Int {
+  let conns = r4_get32(srv, 5)
+  let mut i = 0
+  while i < vec_len(conns) {
+    let c = vec_get(conns, i)
+    if r4_get32(c, 0) == fd_h { return c }
+    i = i + 1
+  }
+  return 0
+}
+
+// --- Main Server Entry ---
+//@needs clock, env, fs, heap, io, proc
+fn srv_run_api(opts: Int) -> Int {
+  let ev = ev_new()
+  if ev <= 0 {
+    eprintln_lit("Arcana: Failed to initialize event loop.")
+    return 1
+  }
+  let listen_fd = ev_tcp_listen(r4_get32(opts, 5), 64)
+  if listen_fd <= 0 {
+    ev_free(ev)
+    eprintln_lit("Arcana: Failed to bind loopback listener.")
+    return 1
+  }
+  let port = ev_tcp_local_port(listen_fd)
+  ev_watch(ev, listen_fd, EV_READ, 1)
+
+  let srv = r4_alloc(32)
+  r4_set32(srv, 0, ev)
+  r4_set32(srv, 1, listen_fd)
+  r4_set32(srv, 2, port)
+  r4_set32(srv, 3, opts)
+  r4_set32(srv, 4, vec_new())
+  r4_set32(srv, 5, vec_new())
+  r4_set32(srv, 6, 1)
+  r4_set32(srv, 7, r4_get32(opts, 7))
+
+  // Emit exact C# readiness JSON line on stdout
+  let rb = buf_new()
+  bp_lit(rb, "{\"apiVersion\":\"v1\",\"endpoint\":\"http://127.0.0.1:")
+  buf_push_i32(rb, port)
+  bp_lit(rb, "/\",\"token\":")
+  jr_write_escaped_str(rb, r4_get32(opts, 6))
+  bp_lit(rb, ",\"backend\":\"folio\"}")
+  let ready = buf_to_str(rb)
+  buf_free(rb)
+  io_println(ready)
+  r4_free(ready)
+
+  arc_sig_init()
+  let mut last_parent_chk = ev_now_ms()
+
+  while r4_get32(srv, 6) != 0 {
+    if arc_sig_triggered() != 0 {
+      r4_set32(srv, 6, 0)
+      break
+    }
+    let ppid = r4_get32(srv, 7)
+    if ppid > 0 && u_elapsed_ms(last_parent_chk, ev_now_ms()) >= 100 {
+      last_parent_chk = ev_now_ms()
+      if arc_pid_alive(ppid) == 0 {
+        r4_set32(srv, 6, 0)
+        break
+      }
+    }
+
+    // Choose short poll timeout when any page broker or async op is active
+    let pages = r4_get32(srv, 4)
+    let conns = r4_get32(srv, 5)
+    let mut active = 0
+    if vec_len(pages) > 0 { active = 1 }
+    if active == 0 {
+      let mut ci = 0
+      while ci < vec_len(conns) {
+        if r4_get32(vec_get(conns, ci), 1) == CONN_HTTP_OP { active = 1 break }
+        ci = ci + 1
+      }
+    }
+    let poll_ms = if active != 0 { 5 } else { 50 }
+    ev_poll(ev, poll_ms)
+
+    let ecnt = ev_event_count(ev)
+    let mut ei = 0
+    while ei < ecnt {
+      let efd = ev_event_fd(ev, ei)
+      let ekind = ev_event_kind(ev, ei)
+      let etag = ev_event_tag(ev, ei)
+      if etag == 1 {
+        let mut accepting = 1
+        while accepting != 0 {
+          let cfd = ev_tcp_accept(listen_fd)
+          if cfd > 0 {
+            let nc = conn_new(cfd)
+            vec_push(conns, nc)
+            ev_watch(ev, cfd, EV_READ, 2)
+          } else {
+            accepting = 0
+          }
+        }
+      } else {
+        let conn = srv_find_conn_by_fd(srv, efd)
+        if conn > 0 {
+          if ev_has_kind(ekind, EV_ERR) != 0 {
+            r4_set32(conn, 1, CONN_DEAD)
+          } else {
+            if ev_has_kind(ekind, EV_READ) != 0 {
+              srv_process_conn_rx(srv, conn)
+            }
+            if r4_get32(conn, 1) != CONN_DEAD && (ev_has_kind(ekind, EV_WRITE) != 0 || buf_len(r4_get32(conn, 3)) > r4_get32(conn, 4)) {
+              srv_flush_tx(srv, conn)
+            }
+            if ev_has_kind(ekind, EV_HUP) != 0 && (r4_get32(conn, 1) == CONN_HTTP_READ || r4_get32(conn, 1) == CONN_WS) {
+              r4_set32(conn, 1, CONN_DEAD)
+            }
+          }
+        }
+      }
+      ei = ei + 1
+    }
+
+    // Pump all committed page brokers
+    let mut pi = 0
+    while pi < vec_len(pages) {
+      page_pump_broker(vec_get(pages, pi))
+      pi = pi + 1
+    }
+
+    // Pump any uncommitted CREATE_PAGE brokers and step all async ops
+    let mut ci = 0
+    while ci < vec_len(conns) {
+      let c = vec_get(conns, ci)
+      if r4_get32(c, 1) == CONN_HTTP_OP {
+        let op = r4_get32(c, 11)
+        if op > 0 {
+          if r4_get32(op, 4) != 0 && r4_get32(op, 2) > 0 {
+            page_pump_broker(r4_get32(op, 2))
+          }
+          srv_step_op(srv, c, op)
+          if r4_get32(c, 1) == CONN_HTTP_WRITE {
+            srv_flush_tx(srv, c)
+          }
+        }
+      } else if r4_get32(c, 1) == CONN_HTTP_WRITE {
+        srv_flush_tx(srv, c)
+      }
+      ci = ci + 1
+    }
+
+    // Drain WS event queues and flush
+    srv_drain_ws_queues(srv)
+
+    // Reap dead connections
+    let mut ri = 0
+    while ri < vec_len(conns) {
+      let c = vec_get(conns, ri)
+      if r4_get32(c, 1) == CONN_DEAD {
+        vec_remove_ptr(conns, c)
+        conn_close_and_free(srv, c)
+      } else {
+        ri = ri + 1
+      }
+    }
+  }
+
+  // Graceful shutdown: close listener, notify WS clients, close all pages & brokers
+  ev_unwatch(ev, listen_fd)
+  ev_close(listen_fd)
+
+  let conns = r4_get32(srv, 5)
+  while vec_len(conns) > 0 {
+    let c = vec_pop(conns)
+    if r4_get32(c, 1) == CONN_WS && r4_get32(c, 10) == 0 {
+      let cf = ws_encode_close_frame(1000, "closed")
+      conn_queue_bytes(c, cf)
+      r4_free(cf)
+      srv_flush_tx(srv, c)
+    }
+    conn_close_and_free(srv, c)
+  }
+  vec_free(conns)
+
+  let pages = r4_get32(srv, 4)
+  while vec_len(pages) > 0 {
+    let p = vec_pop(pages)
+    page_free(p)
+  }
+  vec_free(pages)
+
+  ev_free(ev)
+  r4_free(srv)
+  return 130
+}

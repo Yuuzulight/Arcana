@@ -1,0 +1,778 @@
+// Arcana Runelle 1.1.0: Folio ContentHost Broker Supervision, Protocol & Page State
+module broker
+
+extern fn r4_alloc(bytes: Int) -> Int
+extern fn r4_free(h: Int) -> Int
+extern fn r4_len(h: Int) -> Int
+extern fn r4_get8(h: Int, idx: Int) -> Int
+extern fn r4_set8(h: Int, idx: Int, v: Int) -> Int
+extern fn r4_get32(h: Int, idx: Int) -> Int
+extern fn r4_set32(h: Int, idx: Int, v: Int) -> Int
+
+export const BROKER_TIMEOUT_MS: Int = 35000
+export const BROKER_MAX_LINE_BYTES: Int = 8388608
+export const PAGE_LOG_CAP: Int = 256
+export const WS_CAP_DEFAULT: Int = 256
+export const WS_CAP_SCREENCAST: Int = 2
+
+// --- ArcanaOptions Struct (32 bytes = 8 words) ---
+//   [0]=backend_h, [1]=broker_path_h, [2]=allowed_origins_vec,
+//   [3]=profile_dir_h (0 or owned), [4]=allow_private (0|1),
+//   [5]=port (0..65535), [6]=token_h, [7]=parent_pid (0 or >0)
+
+//@needs heap
+fn opts_new() -> Int {
+  let o = r4_alloc(32)
+  r4_set32(o, 0, "folio")
+  r4_set32(o, 1, 0)
+  r4_set32(o, 2, vec_new())
+  r4_set32(o, 3, 0)
+  r4_set32(o, 4, 0)
+  r4_set32(o, 5, 0)
+  r4_set32(o, 6, 0)
+  r4_set32(o, 7, 0)
+  return o
+}
+
+//@needs heap
+fn opts_network_enabled(opts: Int) -> Int {
+  if r4_get32(opts, 4) != 0 { return 1 }
+  if vec_len(r4_get32(opts, 2)) > 0 { return 1 }
+  return 0
+}
+
+//@needs heap
+fn opts_free(opts: Int) -> Int {
+  if opts <= 0 { return 0 }
+  let b = r4_get32(opts, 0)
+  let bp = r4_get32(opts, 1)
+  let ao = r4_get32(opts, 2)
+  let pd = r4_get32(opts, 3)
+  let tk = r4_get32(opts, 6)
+  if b > 0 { r4_free(b) }
+  if bp > 0 { r4_free(bp) }
+  if ao > 0 {
+    let mut i = 0
+    while i < vec_len(ao) { r4_free(vec_get(ao, i)) i = i + 1 }
+    vec_free(ao)
+  }
+  if pd > 0 { r4_free(pd) }
+  if tk > 0 { r4_free(tk) }
+  return r4_free(opts)
+}
+
+// --- Blank HTML matching FolioBrowserBackend.BlankHtml ---
+//@needs heap
+fn broker_blank_html() -> Int {
+  return "<!doctype html><html><head><title></title></head><body></body></html>"
+}
+
+// --- Error Mapping Result (12 bytes = 3 words) ---
+//   [0]=http_status, [1]=code_h (owned), [2]=msg_h (owned)
+
+//@needs heap
+fn berr_new(status: Int, code_lit: Int, msg_h: Int) -> Int {
+  let e = r4_alloc(12)
+  r4_set32(e, 0, status)
+  r4_set32(e, 1, code_lit)
+  r4_set32(e, 2, msg_h)
+  return e
+}
+
+//@needs heap
+fn berr_free(e: Int) -> Int {
+  if e <= 0 { return 0 }
+  let c = r4_get32(e, 1)
+  let m = r4_get32(e, 2)
+  if c > 0 { r4_free(c) }
+  if m > 0 { r4_free(m) }
+  return r4_free(e)
+}
+
+// Map a parsed broker response JSON root to 0 (success) or berr handle (failure).
+//@needs heap
+fn broker_check_ok(doc: Int) -> Int {
+  let ok_n = jr_obj_get_lit(doc, "ok")
+  if ok_n > 0 && jr_kind(ok_n) == JR_BOOL && r4_get32(ok_n, 1) != 0 {
+    return 0
+  }
+  let err_n = jr_obj_get_lit(doc, "error")
+  let mut code_s = 0
+  let mut msg_s = 0
+  if err_n > 0 && jr_kind(err_n) == JR_OBJ {
+    let cn = jr_obj_get_lit(err_n, "code")
+    let mn = jr_obj_get_lit(err_n, "message")
+    if cn > 0 && jr_kind(cn) == JR_STR { code_s = r4_get32(cn, 1) }
+    if mn > 0 && jr_kind(mn) == JR_STR { msg_s = r4_get32(mn, 1) }
+  }
+  if code_s > 0 && s_eq_lit(code_s, "timeout") != 0 {
+    let m = if msg_s > 0 { s_clone(msg_s) } else { "Folio navigation timed out." }
+    return berr_new(408, "timeout", m)
+  }
+  if code_s > 0 && (s_eq_lit(code_s, "policy_refused") != 0 || s_eq_lit(code_s, "navigation_failed") != 0) {
+    let m = if msg_s > 0 { s_clone(msg_s) } else { "Folio navigation failed." }
+    return berr_new(409, s_clone(code_s), m)
+  }
+  if code_s > 0 && (s_eq_lit(code_s, "unsupported") != 0 || s_eq_lit(code_s, "sandbox_unavailable") != 0 || s_eq_lit(code_s, "sandbox_bypassed") != 0) {
+    let m = if msg_s > 0 { s_clone(msg_s) } else { "The Folio sandbox does not support this operation in the current environment." }
+    return berr_new(501, "unsupported_operation", m)
+  }
+  if msg_s > 0 {
+    return berr_new(409, "operation_failed", s_clone(msg_s))
+  }
+  let b = buf_new()
+  bp_lit(b, "Folio broker operation failed (")
+  if code_s > 0 { buf_push_str(b, code_s) } else { bp_lit(b, "unknown") }
+  bp_lit(b, ").")
+  let m = buf_to_str(b)
+  buf_free(b)
+  return berr_new(409, "operation_failed", m)
+}
+
+// --- Verify hello handshake response JSON. Returns 0 on OK or berr handle on error. ---
+//@needs heap
+fn broker_validate_hello(doc: Int, expected_net: Int) -> Int {
+  let err = broker_check_ok(doc)
+  if err != 0 { return err }
+  let api_n = jr_obj_get_lit(doc, "apiVersion")
+  let eng_n = jr_obj_get_lit(doc, "engine")
+  let mut proto_ok = 0
+  if api_n > 0 && jr_kind(api_n) == JR_STR && s_eq_lit(r4_get32(api_n, 1), "v1") != 0 {
+    if eng_n > 0 && jr_kind(eng_n) == JR_OBJ {
+      let pn = jr_obj_get_lit(eng_n, "protocol")
+      if pn > 0 && jr_kind(pn) == JR_NUM && r4_get32(pn, 3) != 0 && r4_get32(pn, 2) == 1 {
+        proto_ok = 1
+      }
+    }
+  }
+  if proto_ok == 0 {
+    return berr_new(409, "operation_failed", "Expected Folio broker API v1 and content protocol 1.")
+  }
+  let sb_n = jr_obj_get_lit(doc, "sandboxed")
+  if sb_n <= 0 || jr_kind(sb_n) != JR_BOOL || r4_get32(sb_n, 1) == 0 {
+    return berr_new(409, "operation_failed", "Folio broker did not confirm its sandboxed content process.")
+  }
+  let net_n = jr_obj_get_lit(doc, "networkEnabled")
+  let net_ok = if net_n > 0 && jr_kind(net_n) == JR_BOOL {
+    if (r4_get32(net_n, 1) != 0) == (expected_net != 0) { 1 } else { 0 }
+  } else { 0 }
+  if net_ok == 0 {
+    return berr_new(409, "operation_failed", "Folio broker did not confirm the requested network policy.")
+  }
+  return 0
+}
+
+// --- Spawn Folio Broker Process (Exact parity with FolioBrowserBackend.CreateStartInfo) ---
+//@needs clock, env, fs, heap, proc
+fn broker_spawn_proc(opts: Int) -> Int {
+  let broker_path = r4_get32(opts, 1)
+  let is_dll = s_ends_ci_lit(broker_path, ".dll")
+  let ab = buf_new()
+  let mut exe = 0
+  if is_dll != 0 {
+    exe = "dotnet"
+    nul_push(ab, broker_path)
+  } else {
+    exe = s_clone(broker_path)
+  }
+  nul_push_lit(ab, "--broker")
+  let pb = buf_new()
+  bp_lit(pb, "--arcana-parent-pid=")
+  buf_push_i32(pb, sys_pid())
+  let p_arg = buf_to_str(pb)
+  buf_free(pb)
+  nul_push(ab, p_arg)
+  r4_free(p_arg)
+  nul_push_lit(ab, "--stream-events")
+  if r4_get32(opts, 4) != 0 {
+    nul_push_lit(ab, "--allow-private-network")
+  }
+  let origins = r4_get32(opts, 2)
+  let mut oi = 0
+  while oi < vec_len(origins) {
+    let ob = buf_new()
+    bp_lit(ob, "--allow-origin=")
+    buf_push_str(ob, vec_get(origins, oi))
+    let oarg = buf_to_str(ob)
+    buf_free(ob)
+    nul_push(ab, oarg)
+    r4_free(oarg)
+    oi = oi + 1
+  }
+  let argv_nul = buf_to_str(ab)
+  buf_free(ab)
+
+  let eb = buf_new()
+  let prof = r4_get32(opts, 3)
+  if prof > 0 && s_is_blank(prof) == 0 {
+    arc_mkdir_p(prof)
+    let abs_prof = arc_realpath(prof)
+    let sp = arc_path_join_lit(abs_prof, "local-storage.json")
+    let dd = arc_path_join_lit(abs_prof, "downloads")
+    nul_push_kv(eb, "FOLIO_STORAGE_PATH", sp)
+    nul_push_kv(eb, "FOLIO_DOWNLOADS_DIR", dd)
+    r4_free(sp)
+    r4_free(dd)
+    r4_free(abs_prof)
+  } else {
+    let tmp = arc_temp_dir()
+    let d1 = arc_path_join_lit(tmp, "arcana-folio-downloads")
+    let rid = arc_rand_hex32()
+    let dd = arc_path_join(d1, rid)
+    nul_push_kv(eb, "FOLIO_DOWNLOADS_DIR", dd)
+    r4_free(dd)
+    r4_free(rid)
+    r4_free(d1)
+    r4_free(tmp)
+  }
+  let env_nul = buf_to_str(eb)
+  buf_free(eb)
+
+  let h = arc_proc_spawn(exe, argv_nul, env_nul)
+  r4_free(exe)
+  r4_free(argv_nul)
+  r4_free(env_nul)
+  return h
+}
+
+// --- Page Struct (80 bytes = 20 words) ---
+//   [0]=page_id_h, [1]=broker_h, [2]=broker_dead (0|1), [3]=rx_buf,
+//   [4]=next_req_id, [5]=url_h, [6]=title_h, [7]=ref_prefix_h,
+//   [8]=hist_urls_vec, [9]=hist_htmls_vec, [10]=hist_idx,
+//   [11]=logs_vec, [12]=subs_vec, [13]=pending_req_id (0=idle),
+//   [14]=pending_start_ms, [15]=closed,
+//   [16]=pending_reply_json_h (0 or owned), [17]=pending_state (0=wait,1=ok,2=eof,3=timeout),
+//   [18]=broker_os_pid, [19]=last_err_h (0 or owned)
+
+//@needs clock, env, fs, heap, proc
+fn page_new(opts: Int) -> Int {
+  let bh = broker_spawn_proc(opts)
+  if bh <= 0 { return -1 }
+  let p = r4_alloc(80)
+  r4_set32(p, 0, arc_rand_hex32())
+  r4_set32(p, 1, bh)
+  r4_set32(p, 2, 0)
+  r4_set32(p, 3, buf_with_cap(4096))
+  r4_set32(p, 4, 1)
+  r4_set32(p, 5, "about:blank")
+  r4_set32(p, 6, s_empty())
+  let rfx_hex = arc_rand_hex32()
+  let rfx = s_cat_free_both(rfx_hex, ":")
+  r4_set32(p, 7, rfx)
+  r4_set32(p, 8, vec_new())
+  r4_set32(p, 9, vec_new())
+  r4_set32(p, 10, -1)
+  r4_set32(p, 11, vec_new())
+  r4_set32(p, 12, vec_new())
+  r4_set32(p, 13, 0)
+  r4_set32(p, 14, 0)
+  r4_set32(p, 15, 0)
+  r4_set32(p, 16, 0)
+  r4_set32(p, 17, 0)
+  r4_set32(p, 18, arc_proc_pid(bh))
+  r4_set32(p, 19, 0)
+  return p
+}
+
+//@needs heap
+fn page_rotate_ref_prefix(p: Int) -> Int {
+  let old = r4_get32(p, 7)
+  if old > 0 { r4_free(old) }
+  let rfx_hex = arc_rand_hex32()
+  let rfx = s_cat_free_both(rfx_hex, ":")
+  r4_set32(p, 7, rfx)
+  return 0
+}
+
+//@needs heap
+fn page_set_url(p: Int, new_url_h: Int) -> Int {
+  let old = r4_get32(p, 5)
+  if old > 0 { r4_free(old) }
+  r4_set32(p, 5, s_clone(new_url_h))
+  return 0
+}
+
+//@needs heap
+fn page_set_title(p: Int, new_title_h: Int) -> Int {
+  let old = r4_get32(p, 6)
+  if old > 0 { r4_free(old) }
+  r4_set32(p, 6, s_clone(new_title_h))
+  return 0
+}
+
+//@needs heap
+fn page_history_commit(p: Int, url_h: Int, html_h_or_0: Int, replace: Int) -> Int {
+  let urls = r4_get32(p, 8)
+  let htmls = r4_get32(p, 9)
+  let idx = r4_get32(p, 10)
+  if replace != 0 && idx >= 0 {
+    r4_free(vec_get(urls, idx))
+    let oh = vec_get(htmls, idx)
+    if oh > 0 { r4_free(oh) }
+    vec_set(urls, idx, s_clone(url_h))
+    vec_set(htmls, idx, if html_h_or_0 > 0 { s_clone(html_h_or_0) } else { 0 })
+    return idx
+  }
+  // Truncate forward entries past idx
+  while vec_len(urls) > idx + 1 {
+    let ou = vec_pop(urls)
+    let oh = vec_pop(htmls)
+    if ou > 0 { r4_free(ou) }
+    if oh > 0 { r4_free(oh) }
+  }
+  vec_push(urls, s_clone(url_h))
+  vec_push(htmls, if html_h_or_0 > 0 { s_clone(html_h_or_0) } else { 0 })
+  let nidx = vec_len(urls) - 1
+  r4_set32(p, 10, nidx)
+  return nidx
+}
+
+//@needs heap
+fn page_clear_pending(p: Int) -> Int {
+  r4_set32(p, 13, 0)
+  let rep = r4_get32(p, 16)
+  if rep > 0 { r4_free(rep) }
+  r4_set32(p, 16, 0)
+  r4_set32(p, 17, 0)
+  let le = r4_get32(p, 19)
+  if le > 0 { r4_free(le) }
+  r4_set32(p, 19, 0)
+  return 0
+}
+
+// Send a broker request line: fields_json_or_0 is optional interior JSON pairs WITHOUT outer braces (e.g. `"url":"..."`).
+// Returns request id (>0) or -1 on write error / dead broker.
+//@needs clock, heap, proc
+fn page_send_req(p: Int, op_lit: Int, fields_json_or_0: Int) -> Int {
+  if r4_get32(p, 2) != 0 || r4_get32(p, 1) <= 0 {
+    r4_free(op_lit)
+    return -1
+  }
+  let rid = r4_get32(p, 4)
+  r4_set32(p, 4, rid + 1)
+  let b = buf_new()
+  bp_lit(b, "{\"id\":\"")
+  buf_push_i32(b, rid)
+  bp_lit(b, "\",\"op\":")
+  jr_write_escaped_str(b, op_lit)
+  r4_free(op_lit)
+  if fields_json_or_0 > 0 && r4_len(fields_json_or_0) > 0 {
+    buf_push_byte(b, 44)
+    buf_push_str(b, fields_json_or_0)
+  }
+  bp_lit(b, "}\n")
+  let line = buf_to_str(b)
+  buf_free(b)
+  let rc = arc_proc_write(r4_get32(p, 1), line)
+  r4_free(line)
+  if rc < 0 {
+    r4_set32(p, 2, 1)
+    r4_set32(p, 13, rid)
+    r4_set32(p, 17, 2)
+    r4_set32(p, 19, "Folio broker closed its request stream.")
+    return rid
+  }
+  r4_set32(p, 13, rid)
+  r4_set32(p, 14, ev_now_ms())
+  r4_set32(p, 16, 0)
+  r4_set32(p, 17, 0)
+  return rid
+}
+
+// Record bounded log entry for Runtime.console*, Runtime.exception*, Network.*.
+//@needs heap
+fn page_append_log(p: Int, ev_name_h: Int, raw_line_h: Int) -> Int {
+  let is_log = if s_starts_lit(ev_name_h, "Runtime.console") != 0 ||
+                  s_starts_lit(ev_name_h, "Runtime.exception") != 0 ||
+                  s_starts_lit(ev_name_h, "Network.") != 0 { 1 } else { 0 }
+  if is_log == 0 { return 0 }
+  let b = buf_new()
+  bp_lit(b, "{\"name\":")
+  jr_write_escaped_str(b, ev_name_h)
+  bp_lit(b, ",\"data\":")
+  buf_push_str(b, raw_line_h)
+  bp_lit(b, "}")
+  let entry = buf_to_str(b)
+  buf_free(b)
+  let logs = r4_get32(p, 11)
+  vec_push(logs, entry)
+  if vec_len(logs) > PAGE_LOG_CAP {
+    // Shift left by 1 (cap is only 256)
+    let first = vec_get(logs, 0)
+    r4_free(first)
+    let n = vec_len(logs)
+    let mut i = 1
+    while i < n {
+      vec_set(logs, i - 1, vec_get(logs, i))
+      i = i + 1
+    }
+    vec_pop(logs)
+  }
+  return 1
+}
+
+// Broadcast event envelope to matching WebSocket subscribers on this page.
+// Conn layout access: [6]=filter_h, [7]=keep_latest, [8]=ws_queue_vec, [9]=ws_overflowed, [14]=ws_page_id_h
+//@needs heap
+fn page_broadcast_event(p: Int, ev_name_h: Int, raw_line_h: Int) -> Int {
+  let subs = r4_get32(p, 12)
+  let nsubs = vec_len(subs)
+  if nsubs == 0 { return 0 }
+  let page_id = r4_get32(p, 0)
+  let b = buf_new()
+  bp_lit(b, "{\"type\":\"event\",\"pageId\":")
+  jr_write_escaped_str(b, page_id)
+  bp_lit(b, ",\"name\":")
+  jr_write_escaped_str(b, ev_name_h)
+  bp_lit(b, ",\"data\":")
+  buf_push_str(b, raw_line_h)
+  bp_lit(b, "}")
+  let envelope = buf_to_str(b)
+  buf_free(b)
+
+  let mut i = 0
+  while i < nsubs {
+    let conn = vec_get(subs, i)
+    let flt = r4_get32(conn, 6)
+    let match_ok = if flt <= 0 { 1 } else { str_eq(flt, ev_name_h) }
+    if match_ok != 0 && r4_get32(conn, 9) == 0 && r4_get32(conn, 10) == 0 {
+      let q = r4_get32(conn, 8)
+      let keep_latest = r4_get32(conn, 7)
+      let cap = if keep_latest != 0 { WS_CAP_SCREENCAST } else { WS_CAP_DEFAULT }
+      if vec_len(q) >= cap {
+        if keep_latest != 0 {
+          // Drop oldest queued frame
+          let old = vec_get(q, 0)
+          r4_free(old)
+          let qn = vec_len(q)
+          let mut j = 1
+          while j < qn {
+            vec_set(q, j - 1, vec_get(q, j))
+            j = j + 1
+          }
+          vec_pop(q)
+          vec_push(q, s_clone(envelope))
+        } else {
+          r4_set32(conn, 9, 1)
+        }
+      } else {
+        vec_push(q, s_clone(envelope))
+      }
+    }
+    i = i + 1
+  }
+  r4_free(envelope)
+  return 0
+}
+
+// Process one complete JSON line from broker stdout.
+//@needs heap
+fn page_handle_broker_line(p: Int, line_h: Int) -> Int {
+  if s_is_blank(line_h) != 0 { return 0 }
+  let doc = jr_parse(line_h)
+  if jr_is_err(doc) != 0 {
+    jr_free(doc)
+    return 0
+  }
+  let id_n = jr_obj_get_lit(doc, "id")
+  if id_n > 0 && (jr_kind(id_n) == JR_STR || jr_kind(id_n) == JR_NUM) {
+    let rid_s = r4_get32(id_n, 1)
+    let pending = r4_get32(p, 13)
+    if pending > 0 {
+      let pstr = str_from_i32(pending)
+      let matched = str_eq(rid_s, pstr)
+      r4_free(pstr)
+      if matched != 0 {
+        let old = r4_get32(p, 16)
+        if old > 0 { r4_free(old) }
+        r4_set32(p, 16, s_clone(line_h))
+        r4_set32(p, 17, 1)
+      }
+    }
+    jr_free(doc)
+    return 0
+  }
+  let ev_n = jr_obj_get_lit(doc, "event")
+  if ev_n > 0 && jr_kind(ev_n) == JR_STR {
+    let ev_name = r4_get32(ev_n, 1)
+    if s_is_blank(ev_name) == 0 {
+      page_append_log(p, ev_name, line_h)
+      page_broadcast_event(p, ev_name, line_h)
+    }
+  }
+  jr_free(doc)
+  return 0
+}
+
+// Non-blocking drain of broker stdout into complete JSON lines.
+//@needs clock, heap, proc
+fn page_pump_broker(p: Int) -> Int {
+  if r4_get32(p, 2) != 0 || r4_get32(p, 1) <= 0 { return 0 }
+  let bh = r4_get32(p, 1)
+  let rx = r4_get32(p, 3)
+  let mut iter = 0
+  while iter < 16 {
+    let chunk = arc_proc_read_nb(bh, 65536)
+    if chunk == 0 { break }
+    if chunk < 0 {
+      r4_set32(p, 2, 1)
+      if r4_get32(p, 13) > 0 && r4_get32(p, 17) == 0 {
+        r4_set32(p, 17, 2)
+        let err_b = arc_proc_stderr(bh)
+        let msg = if r4_len(err_b) > 0 { err_b } else { r4_free(err_b) "Folio broker closed its response stream." }
+        r4_set32(p, 19, msg)
+      }
+      break
+    }
+    buf_push_str(rx, chunk)
+    r4_free(chunk)
+    iter = iter + 1
+  }
+  // Extract all newline-delimited lines
+  while 1 == 1 {
+    let total = buf_len(rx)
+    let data = r4_get32(rx, 0)
+    let nl = buf_find_byte(rx, 10)
+    if nl < 0 {
+      if total > BROKER_MAX_LINE_BYTES {
+        r4_set32(p, 2, 1)
+        arc_proc_kill(bh)
+        if r4_get32(p, 13) > 0 && r4_get32(p, 17) == 0 {
+          r4_set32(p, 17, 2)
+          r4_set32(p, 19, "Folio broker response exceeded the configured size limit.")
+        }
+      }
+      break
+    }
+    let end_off = if nl > 0 && r4_get8(data, nl - 1) == 13 { nl - 1 } else { nl }
+    let line = str_slice(data, 0, end_off)
+    buf_drop_prefix(rx, nl + 1)
+    page_handle_broker_line(p, line)
+    r4_free(line)
+  }
+  // Check timeout for active request
+  if r4_get32(p, 13) > 0 && r4_get32(p, 17) == 0 {
+    let elapsed = u_elapsed_ms(r4_get32(p, 14), ev_now_ms())
+    if elapsed >= BROKER_TIMEOUT_MS {
+      r4_set32(p, 2, 1)
+      arc_proc_kill(bh)
+      r4_set32(p, 17, 3)
+      r4_set32(p, 19, "Folio broker request timed out.")
+    }
+  }
+  return 0
+}
+
+// Gracefully close broker process (sends close line if alive, waits up to 2s, kills tree if needed).
+//@needs clock, heap, proc
+fn page_close_broker(p: Int) -> Int {
+  let bh = r4_get32(p, 1)
+  if bh <= 0 { return 0 }
+  if r4_get32(p, 2) == 0 && arc_proc_alive(bh) != 0 {
+    let rid = r4_get32(p, 4)
+    r4_set32(p, 4, rid + 1)
+    let b = buf_new()
+    bp_lit(b, "{\"id\":\"")
+    buf_push_i32(b, rid)
+    bp_lit(b, "\",\"op\":\"close\"}\n")
+    let line = buf_to_str(b)
+    buf_free(b)
+    arc_proc_write(bh, line)
+    r4_free(line)
+  }
+  arc_proc_close(bh, 2000)
+  r4_set32(p, 1, 0)
+  r4_set32(p, 2, 1)
+  return 0
+}
+
+// Free page struct and all owned resources. Call after detaching WS subscribers.
+//@needs clock, heap, proc
+fn page_free(p: Int) -> Int {
+  if p <= 0 { return 0 }
+  page_close_broker(p)
+  let pid = r4_get32(p, 0)
+  let rx = r4_get32(p, 3)
+  let u = r4_get32(p, 5)
+  let t = r4_get32(p, 6)
+  let rf = r4_get32(p, 7)
+  let hu = r4_get32(p, 8)
+  let hh = r4_get32(p, 9)
+  let lg = r4_get32(p, 11)
+  let sb = r4_get32(p, 12)
+  let rep = r4_get32(p, 16)
+  let le = r4_get32(p, 19)
+  if pid > 0 { r4_free(pid) }
+  if rx > 0 { buf_free(rx) }
+  if u > 0 { r4_free(u) }
+  if t > 0 { r4_free(t) }
+  if rf > 0 { r4_free(rf) }
+  if hu > 0 {
+    let mut i = 0
+    while i < vec_len(hu) { r4_free(vec_get(hu, i)) i = i + 1 }
+    vec_free(hu)
+  }
+  if hh > 0 {
+    let mut i = 0
+    while i < vec_len(hh) {
+      let x = vec_get(hh, i)
+      if x > 0 { r4_free(x) }
+      i = i + 1
+    }
+    vec_free(hh)
+  }
+  if lg > 0 {
+    let mut i = 0
+    while i < vec_len(lg) { r4_free(vec_get(lg, i)) i = i + 1 }
+    vec_free(lg)
+  }
+  if sb > 0 { vec_free(sb) }
+  if rep > 0 { r4_free(rep) }
+  if le > 0 { r4_free(le) }
+  return r4_free(p)
+}
+
+// Synchronous broker request helper (used for verify-startup and `snapshot` CLI).
+//@needs clock, heap, proc
+fn broker_sync_req(p: Int, op_lit: Int, fields_or_0: Int) -> Int {
+  page_clear_pending(p)
+  let srid = page_send_req(p, op_lit, fields_or_0)
+  if srid < 0 {
+    page_clear_pending(p)
+    return -1
+  }
+  while r4_get32(p, 17) == 0 {
+    page_pump_broker(p)
+    if r4_get32(p, 17) == 0 {
+      io_sleep_ms(2)
+    }
+  }
+  let st = r4_get32(p, 17)
+  if st == 1 {
+    let rep = r4_get32(p, 16)
+    r4_set32(p, 16, 0)
+    page_clear_pending(p)
+    return rep
+  }
+  page_clear_pending(p)
+  return -1
+}
+
+// Verify broker startup handshake before listening (matches FolioBrowserBackend.VerifyStartupAsync).
+// Returns 0 on success, or berr handle on failure.
+//@needs clock, env, fs, heap, proc
+fn broker_verify_startup(opts: Int) -> Int {
+  let p = page_new(opts)
+  if p <= 0 {
+    return berr_new(500, "engine_error", "Unable to start the Folio broker.")
+  }
+  let rep = broker_sync_req(p, "hello", 0)
+  if rep <= 0 {
+    let eb = arc_proc_stderr(r4_get32(p, 1))
+    let msg = if r4_len(eb) > 0 { eb } else { r4_free(eb) "Folio broker closed before completing hello handshake." }
+    page_free(p)
+    return berr_new(409, "operation_failed", msg)
+  }
+  let doc = jr_parse(rep)
+  r4_free(rep)
+  if jr_is_err(doc) != 0 {
+    jr_free(doc)
+    page_free(p)
+    return berr_new(409, "operation_failed", "Folio broker returned invalid hello JSON.")
+  }
+  let herr = broker_validate_hello(doc, opts_network_enabled(opts))
+  jr_free(doc)
+  page_free(p)
+  return herr
+}
+
+// Rewrite snapshot JSON returned by broker: update page.url/title and prefix elements[].reference.
+// Returns owned JSON string handle, or -1 on invalid snapshot.
+//@needs heap
+fn broker_rewrite_snapshot(p: Int, doc: Int) -> Int {
+  let snap = jr_obj_get_lit(doc, "snapshot")
+  if snap <= 0 || jr_kind(snap) != JR_OBJ { return -1 }
+  let url_n = jr_obj_get_ci_lit(snap, "url")
+  if url_n > 0 && jr_kind(url_n) == JR_STR {
+    page_set_url(p, r4_get32(url_n, 1))
+  }
+  let title_n = jr_obj_get_ci_lit(snap, "title")
+  if title_n > 0 && jr_kind(title_n) == JR_STR {
+    page_set_title(p, r4_get32(title_n, 1))
+  }
+  let prefix = r4_get32(p, 7)
+  let els = jr_obj_get_ci_lit(snap, "elements")
+  if els > 0 && jr_kind(els) == JR_ARR {
+    let n = jr_arr_len(els)
+    let mut i = 0
+    while i < n {
+      let el = jr_arr_get(els, i)
+      if jr_kind(el) == JR_OBJ {
+        let rn = jr_obj_get_ci_lit(el, "reference")
+        if rn > 0 && jr_kind(rn) == JR_STR {
+          let old_ref = r4_get32(rn, 1)
+          let new_ref = arc_format_client_ref(prefix, old_ref)
+          r4_free(old_ref)
+          r4_set32(rn, 1, new_ref)
+        }
+      }
+      i = i + 1
+    }
+  }
+  return jr_stringify(snap)
+}
+
+// Update only page.url/title from snapshot response.
+//@needs heap
+fn broker_update_meta_from_snapshot(p: Int, doc: Int) -> Int {
+  let snap = jr_obj_get_lit(doc, "snapshot")
+  if snap <= 0 || jr_kind(snap) != JR_OBJ { return 0 }
+  let url_n = jr_obj_get_ci_lit(snap, "url")
+  if url_n > 0 && jr_kind(url_n) == JR_STR {
+    page_set_url(p, r4_get32(url_n, 1))
+  }
+  let title_n = jr_obj_get_ci_lit(snap, "title")
+  if title_n > 0 && jr_kind(title_n) == JR_STR {
+    page_set_title(p, r4_get32(title_n, 1))
+  }
+  return 1
+}
+
+// Load profile/credentials.json cookies array JSON (or 0 if absent/invalid).
+//@needs fs, heap
+fn broker_load_profile_cookies_json(opts: Int) -> Int {
+  let prof = r4_get32(opts, 3)
+  if prof <= 0 || s_is_blank(prof) != 0 { return 0 }
+  let path = arc_path_join_lit(prof, "credentials.json")
+  if io_file_exists(path) == 0 {
+    r4_free(path)
+    return 0
+  }
+  let content = io_file_read(path)
+  r4_free(path)
+  if content <= 0 { return 0 }
+  let doc = jr_parse(content)
+  r4_free(content)
+  if jr_is_err(doc) != 0 || jr_kind(doc) != JR_OBJ {
+    jr_free(doc)
+    return 0
+  }
+  let cn = jr_obj_get_lit(doc, "cookies")
+  if cn <= 0 || jr_kind(cn) != JR_ARR {
+    jr_free(doc)
+    return 0
+  }
+  let out = jr_stringify(cn)
+  jr_free(doc)
+  return out
+}
+
+// Check if error message matches FolioBrowserBackend.IsSyntaxError ("Expected ... (line ...").
+//@needs heap
+fn broker_is_syntax_error(msg_h: Int) -> Int {
+  if msg_h <= 0 { return 0 }
+  if s_starts_lit(msg_h, "Expected ") != 0 && s_find_lit(msg_h, "(line ") >= 0 {
+    return 1
+  }
+  return 0
+}
