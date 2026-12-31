@@ -945,7 +945,32 @@ fn srv_route_request(srv: Int, conn: Int, req: Int) -> Int {
   }
   if s_eq_lit(method, "GET") != 0 && s_eq_lit(oper, "screenshot") != 0 {
     r4_free(oper)
-    let fmt = http_query_get(r4_get32(req, 3), "format")
+    let q = r4_get32(req, 3)
+    let fmt = http_query_get(q, "format")
+    let shm_name = http_query_get(q, "shmName")
+    if shm_name > 0 {
+      if r4_len(shm_name) == 0 {
+        r4_free(shm_name)
+        if fmt > 0 { r4_free(fmt) }
+        return conn_send_err(conn, 400, "invalid_request", "shmName must not be empty.")
+      }
+      if fmt > 0 {
+        let is_jpeg = s_eq_lit(fmt, "jpeg")
+        let is_rgba = s_eq_lit(fmt, "rgba")
+        r4_free(fmt)
+        if is_jpeg != 0 {
+          r4_free(shm_name)
+          return conn_send_err(conn, 501, "unsupported_operation", "The Folio broker supports PNG screenshots.")
+        }
+        if is_rgba == 0 {
+          r4_free(shm_name)
+          return conn_send_err(conn, 400, "invalid_request", "shmName screenshot transport supports format=rgba.")
+        }
+      }
+      let op = op_new(OP_SCREENSHOT, page)
+      r4_set32(op, 5, shm_name)
+      return srv_start_op(conn, op)
+    }
     if fmt > 0 {
       let is_jpeg = s_eq_lit(fmt, "jpeg")
       r4_free(fmt)
@@ -1666,16 +1691,73 @@ fn srv_step_op(srv: Int, conn: Int, op: Int) -> Int {
   }
 
   if kind == OP_SCREENSHOT {
+    let shm_name = r4_get32(op, 5)
     if step == 0 {
       if r4_get32(page, 13) != 0 { return 0 }
       r4_set32(op, 1, 1)
-      srv_send_on_page(op, page, "screenshot", 0)
+      if shm_name > 0 {
+        let fields = srv_field_str("shmName", shm_name)
+        srv_send_on_page(op, page, "screenshot", fields)
+        r4_free(fields)
+      } else {
+        srv_send_on_page(op, page, "screenshot", 0)
+      }
       return 0
     }
     let doc = srv_take_reply(conn, op, page)
     if doc <= 0 { return 0 }
     let err = broker_check_ok(doc)
     if err != 0 { jr_free(doc) return srv_fail_op_berr(conn, op, err) }
+    if shm_name > 0 {
+      let seq_n = jr_obj_get_lit(doc, "shmSeq")
+      let w_n = jr_obj_get_lit(doc, "width")
+      let h_n = jr_obj_get_lit(doc, "height")
+      let fmt_n = jr_obj_get_lit(doc, "format")
+      let bytes_n = jr_obj_get_lit(doc, "bytes")
+      let mut meta_ok = 0
+      let mut seq_v = 0
+      let mut w_v = 0
+      let mut h_v = 0
+      let mut bytes_v = 0
+      if seq_n > 0 && jr_kind(seq_n) == JR_NUM && r4_get32(seq_n, 3) != 0 &&
+         w_n > 0 && jr_kind(w_n) == JR_NUM && r4_get32(w_n, 3) != 0 &&
+         h_n > 0 && jr_kind(h_n) == JR_NUM && r4_get32(h_n, 3) != 0 &&
+         bytes_n > 0 && jr_kind(bytes_n) == JR_NUM && r4_get32(bytes_n, 3) != 0 &&
+         fmt_n > 0 && jr_kind(fmt_n) == JR_STR && s_eq_lit(r4_get32(fmt_n, 1), "rgba") != 0 {
+        seq_v = r4_get32(seq_n, 2)
+        w_v = r4_get32(w_n, 2)
+        h_v = r4_get32(h_n, 2)
+        bytes_v = r4_get32(bytes_n, 2)
+        if seq_v > 0 && w_v > 0 && h_v > 0 && bytes_v == w_v * h_v * 4 {
+          let shm_h = shm_open(shm_name)
+          if shm_h > 0 {
+            if shm_seq(shm_h) == seq_v {
+              meta_ok = 1
+            }
+            shm_close(shm_h)
+          }
+        }
+      }
+      jr_free(doc)
+      if meta_ok == 0 {
+        return srv_fail_op_err(conn, op, 409, "operation_failed", "Folio broker returned an invalid shared-memory screenshot.")
+      }
+      let jb = buf_new()
+      bp_lit(jb, "{\"ok\":true,\"shmSeq\":")
+      buf_push_i32(jb, seq_v)
+      bp_lit(jb, ",\"width\":")
+      buf_push_i32(jb, w_v)
+      bp_lit(jb, ",\"height\":")
+      buf_push_i32(jb, h_v)
+      bp_lit(jb, ",\"format\":\"rgba\",\"bytes\":")
+      buf_push_i32(jb, bytes_v)
+      buf_push_byte(jb, 125)
+      let jout = buf_to_str(jb)
+      buf_free(jb)
+      let r = http_build_json_resp(200, jout)
+      r4_free(jout)
+      return srv_finish_op_resp(conn, op, r)
+    }
     let mime_n = jr_obj_get_lit(doc, "mimeType")
     let data_n = jr_obj_get_lit(doc, "data")
     let mut png = -1

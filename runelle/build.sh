@@ -35,6 +35,7 @@ STDLIB_MODS=(
   "$STDLIB/crypto.runelle"
   "$STDLIB/url_policy.runelle"
   "$STDLIB/sandbox.runelle"
+  "$STDLIB/shm_ring.runelle"
 )
 
 APP_LIBS=(
@@ -102,6 +103,7 @@ build_binary() {
   compile_rt "$RT/runtime-stage4-durable.c" "$TMP_DIR/rt_durable.o"
   compile_rt "$RT/runtime-stage4-eventloop.c" "$TMP_DIR/rt_eventloop.o"
   compile_rt "$RT/runtime-stage4-sandbox.c" "$TMP_DIR/rt_sandbox.o"
+  compile_rt "$RT/runtime-stage4-synergy.c" "$TMP_DIR/rt_synergy.o"
   compile_rt "$ROOT/runtime/arcana_proc_bridge.c" "$TMP_DIR/rt_bridge.o"
   echo "[build] linking $out_bin..."
   "$CC" -O2 \
@@ -109,6 +111,7 @@ build_binary() {
     "$TMP_DIR/rt_durable.o" \
     "$TMP_DIR/rt_eventloop.o" \
     "$TMP_DIR/rt_sandbox.o" \
+    "$TMP_DIR/rt_synergy.o" \
     "$TMP_DIR/rt_bridge.o" \
     "$TMP_DIR/app.o" \
     -Wl,-z,noexecstack \
