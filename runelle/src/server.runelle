@@ -28,6 +28,7 @@ const OP_SET_COOKIES: Int = 10
 const OP_EXPORT_STORAGE: Int = 11
 const OP_RESTORE_STORAGE: Int = 12
 const OP_SCREENSHOT: Int = 13
+const OP_CDP: Int = 14
 
 const MAX_CREATE_BODY_BYTES: Int = 2097152
 const MAX_ACTION_BODY_BYTES: Int = 8388608
@@ -495,7 +496,7 @@ fn srv_build_storage_restore_js(state_json_h: Int) -> Int {
   let b = buf_with_cap(r4_len(quoted) + 320)
   bp_lit(b, "(()=>{const state=JSON.parse(")
   buf_push_str(b, quoted)
-  bp_lit(b, ");if(location.origin!==state.Origin)return false;localStorage.clear();sessionStorage.clear();for(const[k,v]of Object.entries(state.LocalStorage||{}))localStorage.setItem(k,v);for(const[k,v]of Object.entries(state.SessionStorage||{}))sessionStorage.setItem(k,v);return true;})()")
+  bp_lit(b, ");if(location.origin!==state.Origin)return false;localStorage.clear();sessionStorage.clear();const l=state.LocalStorage||{};const lk=Object.keys(l);for(let i=0;i<lk.length;i++){const k=lk[i];localStorage.setItem(k,l[k]);}const s=state.SessionStorage||{};const sk=Object.keys(s);for(let i=0;i<sk.length;i++){const k=sk[i];sessionStorage.setItem(k,s[k]);}return true;})()")
   r4_free(quoted)
   let out = buf_to_str(b)
   buf_free(b)
@@ -545,10 +546,24 @@ fn srv_dispatch_page_post(srv: Int, conn: Int, page: Int, oper: Int, doc: Int) -
       return conn_send_err(conn, 400, "invalid_request", "CDP request is required.")
     }
     let meth = jr_obj_get_str_ci(body_obj, "method")
-    if meth <= 0 {
+    if meth <= 0 || s_is_blank(meth) != 0 {
       return conn_send_err(conn, 400, "invalid_request", "method is required.")
     }
-    return conn_send_err(conn, 501, "unsupported_operation", "Folio CDP is not supported in this offline fixture slice.")
+    let mut p_node = jr_obj_get_ci_lit(body_obj, "parameters")
+    if p_node <= 0 || jr_kind(p_node) != JR_OBJ {
+      p_node = jr_obj_get_ci_lit(body_obj, "params")
+    }
+    let jb = buf_new()
+    bp_lit(jb, "\"method\":")
+    jr_write_escaped_str(jb, meth)
+    bp_lit(jb, ",\"params\":")
+    if p_node > 0 && jr_kind(p_node) == JR_OBJ { jr_write_val(jb, p_node) }
+    else { bp_lit(jb, "{}") }
+    let op = op_new(OP_CDP, page)
+    r4_set32(op, 5, buf_to_str(jb))
+    buf_free(jb)
+    r4_set32(op, 6, s_clone(meth))
+    return srv_start_op(conn, op)
   }
   if s_eq_lit(oper, "find") != 0 {
     let q = jr_obj_get_str_ci(body_obj, "value")
@@ -1569,7 +1584,7 @@ fn srv_step_op(srv: Int, conn: Int, op: Int) -> Int {
   if kind == OP_EXPORT_STORAGE {
     if step == 0 {
       if r4_get32(page, 13) != 0 { return 0 }
-      let js = "(()=>{const e=s=>{const p=[];for(let i=0;i<s.length;i++){const k=s.key(i);if(k!==null)p.push([k,s.getItem(k)]);}return Object.fromEntries(p);};return{origin:location.origin,local:e(localStorage),session:e(sessionStorage)};})()"
+      let js = "(()=>{const e=s=>{const o={};for(let i=0;i<s.length;i++){const k=s.key(i);if(k!==null)o[k]=s.getItem(k);}return o;};return{origin:location.origin,local:e(localStorage),session:e(sessionStorage)};})()"
       let wrapped = srv_wrap_eval_expr(js)
       r4_free(js)
       let f = srv_field_str("expression", wrapped)
@@ -1680,6 +1695,25 @@ fn srv_step_op(srv: Int, conn: Int, op: Int) -> Int {
     }
     let r = http_build_bytes_resp("image/png", png)
     r4_free(png)
+    return srv_finish_op_resp(conn, op, r)
+  }
+
+  if kind == OP_CDP {
+    if step == 0 {
+      if r4_get32(page, 13) != 0 { return 0 }
+      r4_set32(op, 1, 1)
+      srv_send_on_page(op, page, "cdp", r4_get32(op, 5))
+      return 0
+    }
+    let doc = srv_take_reply(conn, op, page)
+    if doc <= 0 { return 0 }
+    let err = broker_check_ok(doc)
+    if err != 0 { jr_free(doc) return srv_fail_op_berr(conn, op, err) }
+    let rn = jr_obj_get_lit(doc, "result")
+    let out_json = if rn > 0 { jr_stringify(rn) } else { "{}" }
+    jr_free(doc)
+    let r = http_build_json_resp(200, out_json)
+    r4_free(out_json)
     return srv_finish_op_resp(conn, op, r)
   }
   return 0

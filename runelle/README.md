@@ -48,11 +48,14 @@ Set `RUNELLE_HOME` if the Runelle `1.1.0` toolchain is not installed at `~/.loca
 ## Verified Parity & Tests
 
 - `bash runelle/build.sh --check`: 8/8 `.runelle` files OK, `runelle-pkg resolve` OK
-- `bash runelle/build.sh`: compiles 9,169 combined lines into a `214,984 B` standalone native binary (zero Node, zero .NET)
-- `bash runelle/build.sh --test`: all unit tests passed (including 5,000-iteration handle-leak stress loop)
-- `bash runelle/build.sh --cross-check`: 4/4 targets generated valid objects (`linux-x64` 239K, `win64` COFF 386K, `linux-arm64` ELF 405K, `darwin-arm64` Mach-O 351K)
-- `node --test runelle/tests/arcana_e2e.test.mjs`: 9/9 passed (CLI, `FOLIO_UNSANDBOXED=1` abort, auth/origin/405, inline HTML lifecycle, password redaction, stale refs `409`, evaluate syntax fallback, `find`, `wait`, PNG screenshot, JPEG/CDP `501`, cookies/storage, loopback nav/history/`policy_refused`/`credentials.json`, WS screencast + idle-WS shutdown, WS burst overflow `1011`, broker crash `DELETE 204`, `--arcana-parent-pid` exit `130`)
-- C# external-endpoint `ApiServerTests` against live `runelle/target/arcana`: 3/3 Folio-compatible tests passed (`V1RequiresTokenOriginAndServesPageActions`, `V1ServesFullLifecycleTabsAndHistory`, `V1ServesFullActionsSnapshotAndEvaluation`); `V1ServesStorageCookiesScreenshotAndDiagnostics` expects raw CDP `200 OK`, whereas Folio by spec returns `501 unsupported_operation` (verified in `arcana_e2e.test.mjs`)
+- `bash runelle/build.sh`: compiles 9,203 combined lines into a `214,984 B` standalone native binary (zero Node, zero .NET)
+- `bash runelle/build.sh --test`: all unit tests passed (`223,176 B`, including 5,000-iteration handle-leak stress loop)
+- `bash runelle/build.sh --cross-check`: 4/4 targets generated valid objects (`linux-x64` 240K, `win64` COFF 389K, `linux-arm64` ELF 407K, `darwin-arm64` Mach-O 353K)
+- `node --test --test-timeout=20000 runelle/tests/arcana_e2e.test.mjs`: 9/9 passed (CLI, `FOLIO_UNSANDBOXED=1` abort, auth/origin/405, inline HTML lifecycle, password redaction, stale refs `409`, evaluate syntax fallback, `find`, `wait`, PNG screenshot, JPEG/unsupported CDP `501`, cookies/storage, loopback nav/history/`policy_refused`/`credentials.json`, WS screencast + idle-WS shutdown, WS burst overflow `1011`, broker crash `DELETE 204`, `--arcana-parent-pid` exit `130`)
+- `POST /v1/pages/{id}/cdp` now forwards `method` + `params`/`parameters` via broker `"cdp"` (`OP_CDP`), returning unwrapped CDP `result` JSON on `200 OK` (while preserving `501` for unsupported methods)
+- Storage restore/export JS (`srv_build_storage_restore_js`, `OP_EXPORT_STORAGE`) uses `Object.keys` + indexed `for` loops and plain object assignment instead of `for..of` destructuring / `Object.entries` / `Object.fromEntries` for compatibility with Folio's Runelle JS VM (live-verified non-empty `localStorage`/`sessionStorage` restore -> `200`)
+- C# external-endpoint `ApiServerTests` against live `runelle/target/arcana` + Runelle `folio`: **4/4 passed, 0 failed** (`V1RequiresTokenOriginAndServesPageActions`, `V1ServesFullLifecycleTabsAndHistory`, `V1ServesFullActionsSnapshotAndEvaluation`, `V1ServesStorageCookiesScreenshotAndDiagnostics`)
+- C# `FolioApiBackendTests` against Runelle `folio` + Runelle `arcana`: **10/10 passed, 0 failed** (6 skipped)
 - Baseline `dotnet test Arcana.slnx --no-build`: 15/15 passed, 0 failed, 38 skipped (broker-gated)
 - Existing `node --test tests/panel/*.test.mjs`: 20/20 passed
 
