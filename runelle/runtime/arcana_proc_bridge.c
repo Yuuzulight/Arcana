@@ -1173,11 +1173,19 @@ int32_t arc_mkdir_p(int32_t path_h) {
             if (p[0] != '\0') {
                 struct stat st;
                 if (stat(p, &st) != 0) {
+#if defined(_WIN32)
+                    if (_mkdir(p) != 0 && errno != EEXIST) {
+#else
                     if (mkdir(p, 0755) != 0 && errno != EEXIST) {
+#endif
                         free(p);
                         return -1;
                     }
+#if defined(_WIN32)
+                } else if ((st.st_mode & _S_IFMT) != _S_IFDIR) {
+#else
                 } else if (!S_ISDIR(st.st_mode)) {
+#endif
                     free(p);
                     return -1;
                 }
