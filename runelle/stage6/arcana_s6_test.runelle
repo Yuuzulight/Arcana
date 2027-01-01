@@ -1,0 +1,522 @@
+// Arcana Runelle 2.0 (Stage-6c): Native End-to-End Verification Suite
+// Imports separately compiled .rmi interfaces: policy_s6.rmi, json_s6.rmi, http_ws_s6.rmi
+program
+
+extern fn r6_alloc(bytes: u64) -> Handle
+extern fn r6_free(h: Handle) -> i64
+extern fn r6_len(h: Handle) -> u64
+extern fn r6_get8(h: Handle, idx: u64) -> i64
+extern fn r6_set8(h: Handle, idx: u64, v: i64) -> i64
+extern fn r6_str_eq(a: str, b: str) -> i64
+extern fn r6_print_str(s: str) -> i64
+extern fn r6_print_i64(v: i64) -> i64
+extern fn r6_print_u64(v: u64) -> i64
+extern fn r6_vheap_live_handles() -> u64
+extern fn r6_root_set(h: Handle) -> i64
+extern fn r6_sget(idx: u64) -> i64
+extern fn r6_sput(idx: u64, v: i64) -> i64
+
+fn t_assert(cond: i64, label: str) -> i64 {
+  if cond == 0i64 {
+    let pfx: str = "FAIL: "
+    r6_print_str(pfx)
+    r6_print_str(label)
+    r6_free(pfx)
+    r6_free(label)
+    return 1i64
+  }
+  r6_free(label)
+  return 0i64
+}
+
+fn t_str_eq_lit(actual: str, expected_lit: str) -> i64 {
+  if u64(actual) == 0u64 {
+    r6_free(expected_lit)
+    return 0i64
+  }
+  let ok: i64 = r6_str_eq(actual, expected_lit)
+  r6_free(expected_lit)
+  return ok
+}
+
+// Lexical PolicyAudit handlers (outer & inner) backed by root telemetry handle.
+fn audit_outer(kind: i64, code: i64) -> i64 {
+  if kind == 1i64 {
+    r6_sput(0u64, r6_sget(0u64) + 1i64)
+  } else if kind == 2i64 {
+    r6_sput(1u64, r6_sget(1u64) + 1i64)
+  } else if kind == 3i64 {
+    r6_sput(2u64, r6_sget(2u64) + 1i64)
+  }
+  r6_sput(3u64, code)
+  return 10i64
+}
+
+fn audit_inner(kind: i64, code: i64) -> i64 {
+  let _k: i64 = kind
+  r6_sput(4u64, r6_sget(4u64) + 1i64)
+  r6_sput(5u64, code)
+  return 20i64
+}
+
+fn audit_noop(kind: i64, code: i64) -> i64 {
+  let _k: i64 = kind
+  let _c: i64 = code
+  return 0i64
+}
+
+// Exercises nested `provide PolicyAudit` unwound by '?' early return across .rmi Decision!
+fn nested_provide_early_q(tok: str, auth: str, origin: str, folio: str, allow_priv: i64) -> Decision {
+  provide PolicyAudit { record: audit_inner } {
+    let _ok: i64 = policy_authorize_request(tok, auth, origin, folio, allow_priv)?
+    let _r: i64 = PolicyAudit::record(1i64, 900i64)
+    return Decision::Allow
+  }
+  return Decision::Deny(9999i64)
+}
+
+fn test_policy_suite() -> i64 {
+  let mut fails: i64 = 0i64
+
+  // 1. Constant-time Bearer token policy with exhaustive Decision match
+  let tok: str = "secret-token-123"
+  let good: str = "Bearer secret-token-123"
+  let bad_tok: str = "Bearer secret-token-124"
+  let bad_sch: str = "Basic secret-token-123"
+  let empty: str = ""
+
+  let d_ok: i64 = match policy_check_bearer(tok, good) {
+    Decision::Allow => 1i64,
+    Decision::Deny(_) => 0i64,
+    Decision::Prompt(_) => 0i64,
+  }
+  fails = fails + t_assert(d_ok, "bearer valid -> Allow")
+  fails = fails + t_assert(policy_decision_code(policy_check_bearer(tok, bad_tok)) == -4012i64, "bearer mismatch -> Deny(4012)")
+  fails = fails + t_assert(policy_decision_code(policy_check_bearer(tok, bad_sch)) == -4011i64, "bearer wrong scheme -> Deny(4011)")
+  fails = fails + t_assert(policy_decision_code(policy_check_bearer(tok, empty)) == -4010i64, "bearer empty -> Deny(4010)")
+  fails = fails + t_assert(policy_decision_code(policy_check_bearer(tok, Handle(0u64))) == -4010i64, "bearer null -> Deny(4010)")
+  r6_free(bad_tok) r6_free(bad_sch) r6_free(empty)
+
+  // 2. Loopback Origin policy
+  let o1: str = "http://127.0.0.1:3000"
+  let o2: str = "https://LOCALHOST:8443"
+  let o3: str = "http://[::1]:9000"
+  let o4: str = "https://foreign.example"
+  let o5: str = "http://127.0.0.1.evil.com"
+  let o6: str = "   "
+  let o7: str = "http://user@127.0.0.1:3000"
+
+  fails = fails + t_assert(policy_decision_code(policy_check_origin(Handle(0u64))) == 0i64, "origin missing allowed")
+  fails = fails + t_assert(policy_decision_code(policy_check_origin(o6)) == 0i64, "origin blank allowed")
+  fails = fails + t_assert(policy_decision_code(policy_check_origin(o1)) == 0i64, "origin 127.0.0.1 allowed")
+  fails = fails + t_assert(policy_decision_code(policy_check_origin(o2)) == 0i64, "origin LOCALHOST allowed")
+  fails = fails + t_assert(policy_decision_code(policy_check_origin(o3)) == 0i64, "origin [::1] allowed")
+  fails = fails + t_assert(policy_decision_code(policy_check_origin(o4)) == -4031i64, "origin foreign denied")
+  fails = fails + t_assert(policy_decision_code(policy_check_origin(o5)) == -4031i64, "origin suffix spoof denied")
+  fails = fails + t_assert(policy_decision_code(policy_check_origin(o7)) == -4030i64, "origin userinfo denied")
+
+  // 3. Folio allowed origins (Allow / Prompt / Deny)
+  let fo1: str = "https://example.com/fixtures/"
+  let fo2: str = "https://*"
+  let fo3: str = "http://example.com"
+  let fo4: str = "https://name:secret@example.com"
+  let fo5: str = "https://example.com/?q=1"
+  let fo6: str = "https://example.com/#frag"
+  let fo7: str = "http://127.0.0.1:8080"
+
+  fails = fails + t_assert(policy_decision_code(policy_check_folio_origin(fo1, 0i64)) == 0i64, "folio https ok")
+  fails = fails + t_assert(policy_decision_code(policy_check_folio_origin(fo2, 0i64)) == 0i64, "folio wildcard ok")
+  fails = fails + t_assert(policy_decision_code(policy_check_folio_origin(fo3, 0i64)) == -4032i64, "folio public http denied")
+  fails = fails + t_assert(policy_decision_code(policy_check_folio_origin(fo4, 0i64)) == -4030i64, "folio userinfo denied")
+  fails = fails + t_assert(policy_decision_code(policy_check_folio_origin(fo5, 0i64)) == -4033i64, "folio query denied")
+  fails = fails + t_assert(policy_decision_code(policy_check_folio_origin(fo6, 0i64)) == -4033i64, "folio frag denied")
+  fails = fails + t_assert(policy_decision_code(policy_check_folio_origin(fo7, 0i64)) == 2001i64, "folio loopback http prompts w/o flag")
+  fails = fails + t_assert(policy_decision_code(policy_check_folio_origin(fo7, 1i64)) == 0i64, "folio loopback http allowed w/ flag")
+
+  // 4. Fallback URL validation
+  let u1: str = "https://example.com/a"
+  let u2: str = "file:///etc/passwd"
+  fails = fails + t_assert(policy_decision_code(policy_check_fallback_url(u1)) == 0i64, "fallback https ok")
+  fails = fails + t_assert(policy_decision_code(policy_check_fallback_url(u2)) == -4034i64, "fallback file denied")
+  r6_free(u1) r6_free(u2)
+
+  // 5. Lexical PolicyAudit + '?' propagation + LIFO restore + tether unwind
+  let audit_buf: Handle = r6_alloc(64u64)
+  r6_root_set(audit_buf)
+  provide PolicyAudit { record: audit_outer } {
+    // Allow path
+    let r_allow: Decision = policy_authorize_audited(tok, good, o1, fo1, 0i64)
+    fails = fails + t_assert(policy_decision_code(r_allow) == 0i64, "audited request Allow")
+    fails = fails + t_assert(r6_sget(0u64) == 1i64 && r6_sget(3u64) == 200i64, "audit_outer recorded Allow(200)")
+
+    // Deny path (foreign origin via '?')
+    let r_deny: Decision = policy_authorize_audited(tok, good, o4, fo1, 0i64)
+    fails = fails + t_assert(policy_decision_code(r_deny) == -4031i64, "audited request Deny(4031)")
+    fails = fails + t_assert(r6_sget(1u64) == 1i64 && r6_sget(3u64) == 4031i64, "audit_outer recorded Deny(4031)")
+
+    // Prompt path (private http without allow_private via '?')
+    let r_prompt: Decision = policy_authorize_audited(tok, good, o1, fo7, 0i64)
+    fails = fails + t_assert(policy_decision_code(r_prompt) == 2001i64, "audited request Prompt(2001)")
+    fails = fails + t_assert(r6_sget(2u64) == 1i64 && r6_sget(3u64) == 2001i64, "audit_outer recorded Prompt(2001)")
+
+    // Nested provide: Allow invokes audit_inner twice (200 + 900)
+    let r_in_ok: Decision = nested_provide_early_q(tok, good, o1, fo1, 0i64)
+    fails = fails + t_assert(policy_decision_code(r_in_ok) == 0i64, "nested provide Allow")
+    fails = fails + t_assert(r6_sget(4u64) == 2i64 && r6_sget(5u64) == 900i64, "audit_inner recorded 2 calls")
+
+    // Nested provide: '?' early return unwinds audit_inner cleanly!
+    let r_in_err: Decision = nested_provide_early_q(tok, good, o4, fo1, 0i64)
+    fails = fails + t_assert(policy_decision_code(r_in_err) == -4031i64, "nested provide '?' early Deny")
+    fails = fails + t_assert(r6_sget(4u64) == 2i64, "audit_inner not called on '?' unwind")
+
+    // Confirm outer PolicyAudit handler was restored after nested '?' unwind
+    let ret_outer: i64 = PolicyAudit::record(1i64, 777i64)
+    fails = fails + t_assert(ret_outer == 10i64 && r6_sget(3u64) == 777i64 && r6_sget(4u64) == 2i64, "LIFO PolicyAudit restored after '?'")
+
+    // Tether unwind on '?' early return: r6_free(scratch) MUST succeed (no exit 2 trap)!
+    let scratch: Handle = r6_alloc(16u64)
+    let tp_deny: Decision = policy_authorize_tethered_probe(tok, good, o4, fo1, 0i64, scratch)
+    fails = fails + t_assert(policy_decision_code(tp_deny) == -4031i64, "tethered probe Deny")
+    fails = fails + t_assert(r6_get8(scratch, 0u64) == 0x55i64, "tethered probe marker before '?'")
+    let tp_allow: Decision = policy_authorize_tethered_probe(tok, good, o1, fo1, 0i64, scratch)
+    fails = fails + t_assert(policy_decision_code(tp_allow) == 0i64, "tethered probe Allow")
+    fails = fails + t_assert(r6_get8(scratch, 0u64) == 0xAAi64, "tethered probe marker after '?'")
+    r6_free(scratch)
+  }
+  r6_free(audit_buf)
+
+  r6_free(tok) r6_free(good)
+  r6_free(o1) r6_free(o2) r6_free(o3) r6_free(o4) r6_free(o5) r6_free(o6) r6_free(o7)
+  r6_free(fo1) r6_free(fo2) r6_free(fo3) r6_free(fo4) r6_free(fo5) r6_free(fo6) r6_free(fo7)
+
+  // 6. Element reference rewriting (top-level + iframe + stale detection)
+  let pfx: str = "abc123:"
+  let r1: str = "folio-1-e4"
+  let c1: String = policy_format_client_ref(pfx, r1)
+  fails = fails + t_assert(t_str_eq_lit(c1, "abc123:folio-1-e4"), "ref format top")
+  let b1: String = policy_resolve_broker_ref(pfx, c1)
+  fails = fails + t_assert(t_str_eq_lit(b1, "folio-1-e4"), "ref resolve top")
+  r6_free(r1) r6_free(c1) r6_free(b1)
+
+  let r2: str = "f12e-folio-1-e9"
+  let c2: String = policy_format_client_ref(pfx, r2)
+  fails = fails + t_assert(t_str_eq_lit(c2, "f12e_abc123:folio-1-e9"), "ref format iframe")
+  let b2: String = policy_resolve_broker_ref(pfx, c2)
+  fails = fails + t_assert(t_str_eq_lit(b2, "f12e-folio-1-e9"), "ref resolve iframe")
+  r6_free(r2) r6_free(c2) r6_free(b2)
+
+  let stale1: str = "other:folio-1-e4"
+  let sr1: String = policy_resolve_broker_ref(pfx, stale1)
+  fails = fails + t_assert(u64(sr1) == 0u64, "ref stale top rejected")
+  r6_free(stale1)
+
+  let stale2: str = "f12e_other:folio-1-e9"
+  let sr2: String = policy_resolve_broker_ref(pfx, stale2)
+  fails = fails + t_assert(u64(sr2) == 0u64, "ref stale iframe rejected")
+  r6_free(stale2)
+  r6_free(pfx)
+
+  fails = fails + t_assert(if r6_vheap_live_handles() == 0u64 { 1i64 } else { 0i64 }, "policy suite zero vheap leaks")
+  return fails
+}
+
+fn test_json_cdp_suite() -> i64 {
+  let mut fails: i64 = 0i64
+
+  // 1. Complex RFC 8259 JSON validation, 64-bit ints, raw floats, case-insensitive keys, UTF-16 surrogates
+  let src: str = "{\"x\":12.5,\"y\":-3.25e2,\"n\":42,\"big\":9007199254740991,\"neg\":-2147483648,\"ok\":true,\"nil\":null,\"emo\":\"\\uD83D\\uDE00\",\"Ref\":\"e1\"}"
+  let v_ok: i64 = match json_validate(src) {
+    JsonRes::Ok(_) => 1i64,
+    JsonRes::Err(_) => 0i64,
+  }
+  fails = fails + t_assert(v_ok, "json validate complex valid")
+
+  let kx: str = "x"
+  let rx: String = json_get_raw_ci(src, kx)
+  fails = fails + t_assert(t_str_eq_lit(rx, "12.5"), "json float raw 12.5")
+  r6_free(kx) r6_free(rx)
+
+  let ky: str = "Y"
+  let ry: String = json_get_raw_ci(src, ky)
+  fails = fails + t_assert(t_str_eq_lit(ry, "-3.25e2"), "json exp raw -3.25e2")
+  r6_free(ky) r6_free(ry)
+
+  let kn: str = "n"
+  fails = fails + t_assert(json_get_i64_ci(src, kn, -1i64) == 42i64, "json int 42")
+  r6_free(kn)
+
+  let kbig: str = "big"
+  fails = fails + t_assert(json_get_i64_ci(src, kbig, 0i64) == 9007199254740991i64, "json native 64-bit int")
+  r6_free(kbig)
+
+  let kneg: str = "neg"
+  fails = fails + t_assert(json_get_i64_ci(src, kneg, 0i64) == -2147483648i64, "json INT_MIN")
+  r6_free(kneg)
+
+  let kref: str = "ref"
+  let vref: String = json_get_str_ci(src, kref)
+  fails = fails + t_assert(t_str_eq_lit(vref, "e1"), "json case-insensitive lookup")
+  r6_free(kref) r6_free(vref)
+
+  let kemo: str = "emo"
+  let vemo: String = json_get_str_ci(src, kemo)
+  let emo_ok: i64 = if u64(vemo) != 0u64 && r6_len(vemo) == 4u64 && r6_get8(vemo, 0u64) == 0xF0i64 && r6_get8(vemo, 1u64) == 0x9Fi64 && r6_get8(vemo, 2u64) == 0x98i64 && r6_get8(vemo, 3u64) == 0x80i64 { 1i64 } else { 0i64 }
+  fails = fails + t_assert(emo_ok, "json UTF-16 surrogate pair -> UTF-8")
+  r6_free(kemo) r6_free(vemo)
+  r6_free(src)
+
+  // 2. Reject invalid RFC 8259 inputs
+  let bad1: str = "{\"a\":01}"
+  fails = fails + t_assert(json_res_code(json_validate(bad1)) == 1004i64, "json reject leading zero")
+  r6_free(bad1)
+
+  let bad2: str = "{\"a\":1} trailing"
+  fails = fails + t_assert(json_res_code(json_validate(bad2)) == 1006i64, "json reject trailing chars")
+  r6_free(bad2)
+
+  let bad3: str = "\"\\uD83D\""
+  fails = fails + t_assert(json_res_code(json_validate(bad3)) == 1003i64, "json reject unpaired surrogate")
+  r6_free(bad3)
+
+  // 3. Zero-copy CDP / JSON-RPC framing (8-field sret CdpFrameHdr across .rmi)
+  let cdp_req: str = "{\"id\":42,\"method\":\"Page.navigate\",\"params\":{\"url\":\"https://example.com\"}}"
+  let chdr: CdpFrameHdr = json_parse_cdp_frame(cdp_req)
+  fails = fails + t_assert(chdr.ok == 1i64 && chdr.err_code == 0i64 && chdr.rpc_id == 42i64 && chdr.has_error == 0i64, "cdp request hdr sret")
+  let m_str: String = json_unescape_at(cdp_req, chdr.method_off, chdr.method_len)
+  fails = fails + t_assert(t_str_eq_lit(m_str, "Page.navigate"), "cdp method extracted")
+  let p_str: String = http_slice_copy(cdp_req, chdr.params_off, chdr.params_len)
+  fails = fails + t_assert(t_str_eq_lit(p_str, "{\"url\":\"https://example.com\"}"), "cdp params slice")
+  r6_free(m_str) r6_free(p_str) r6_free(cdp_req)
+
+  // 4. CDP error response + "parameters" alias + huge-integer overflow fallback
+  let cdp_err: str = "{\"id\":77,\"error\":{\"code\":-32601,\"message\":\"unsupported\"}}"
+  let ehdr: CdpFrameHdr = json_parse_cdp_frame(cdp_err)
+  fails = fails + t_assert(ehdr.ok == 1i64 && ehdr.rpc_id == 77i64 && ehdr.has_error == 1i64, "cdp error response hdr")
+  r6_free(cdp_err)
+
+  let cdp_alias: str = "{\"id\":88,\"method\":\"DOM.getDocument\",\"parameters\":{\"depth\":2}}"
+  let ahdr: CdpFrameHdr = json_parse_cdp_frame(cdp_alias)
+  fails = fails + t_assert(ahdr.ok == 1i64 && ahdr.rpc_id == 88i64 && ahdr.params_len == 11u64, "cdp parameters alias hdr")
+  let ap_str: String = http_slice_copy(cdp_alias, ahdr.params_off, ahdr.params_len)
+  fails = fails + t_assert(t_str_eq_lit(ap_str, "{\"depth\":2}"), "cdp parameters alias slice")
+  r6_free(ap_str) r6_free(cdp_alias)
+
+  let huge_int: str = "{\"n\":99999999999999999999999999}"
+  let khuge: str = "n"
+  fails = fails + t_assert(json_get_i64_ci(huge_int, khuge, -777i64) == -777i64, "json i64 overflow graceful fallback")
+  r6_free(khuge) r6_free(huge_int)
+
+  // 5. Build CDP request & Page API error body + re-validate round-trip
+  let m_eval: str = "Runtime.evaluate"
+  let p_eval: str = "{\"expression\":\"1+1\"}"
+  let built: String = json_build_cdp_request(108i64, m_eval, p_eval)
+  fails = fails + t_assert(t_str_eq_lit(built, "{\"id\":108,\"method\":\"Runtime.evaluate\",\"params\":{\"expression\":\"1+1\"}}"), "cdp builder exact json")
+  fails = fails + t_assert(json_res_code(json_validate(built)) == 0i64, "cdp builder valid json")
+  r6_free(m_eval) r6_free(p_eval) r6_free(built)
+
+  let ec: str = "policy_refused"
+  let em: str = "origin \"foreign\" denied"
+  let ebody: String = json_build_error_body(ec, em)
+  fails = fails + t_assert(t_str_eq_lit(ebody, "{\"error\":{\"code\":\"policy_refused\",\"message\":\"origin \\\"foreign\\\" denied\"}}"), "error body escaping")
+  fails = fails + t_assert(json_res_code(json_validate(ebody)) == 0i64, "error body valid json")
+  r6_free(ec) r6_free(em) r6_free(ebody)
+
+  fails = fails + t_assert(if r6_vheap_live_handles() == 0u64 { 1i64 } else { 0i64 }, "json suite zero vheap leaks")
+  return fails
+}
+
+fn test_http_ws_suite() -> i64 {
+  let mut fails: i64 = 0i64
+
+  // 1. RFC 6455 official Sec-WebSocket-Accept vector + 101 response builder
+  let key: str = "dGhlIHNhbXBsZSBub25jZQ=="
+  let acc: String = ws_server_accept(key)
+  fails = fails + t_assert(t_str_eq_lit(acc, "s3pPLMBiTxaQ9kYGzzhZRbK+xOo="), "RFC 6455 Sec-WebSocket-Accept")
+  let upg: String = http_build_ws_upgrade_resp(acc)
+  fails = fails + t_assert(t_str_eq_lit(upg, "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n\r\n"), "ws 101 upgrade resp")
+  r6_free(key) r6_free(acc) r6_free(upg)
+
+  // 2. Base64 encode/decode + PNG magic check + invalid char reject
+  let png: Handle = r6_alloc(10u64)
+  r6_set8(png, 0u64, 137i64) r6_set8(png, 1u64, 80i64) r6_set8(png, 2u64, 78i64) r6_set8(png, 3u64, 71i64)
+  r6_set8(png, 4u64, 13i64)  r6_set8(png, 5u64, 10i64) r6_set8(png, 6u64, 26i64) r6_set8(png, 7u64, 10i64)
+  r6_set8(png, 8u64, 0i64)   r6_set8(png, 9u64, 255i64)
+  let enc: String = b64_encode(png)
+  let dec: Handle = b64_decode(enc)
+  fails = fails + t_assert(if u64(dec) != 0u64 && r6_str_eq(png, dec) != 0i64 { 1i64 } else { 0i64 }, "b64 png roundtrip")
+  fails = fails + t_assert(is_png_magic(dec) == 1i64, "png magic valid")
+  r6_free(png) r6_free(enc) r6_free(dec)
+
+  let bad_b64: str = "abc!"
+  let d_bad: Handle = b64_decode(bad_b64)
+  fails = fails + t_assert(if u64(d_bad) == 0u64 { 1i64 } else { 0i64 }, "b64 reject invalid char")
+  r6_free(bad_b64)
+
+  // 3. HTTP/1.1 zero-copy request parse + chunked transfer-encoding + header lookup + query decode
+  let raw_http: str = "POST /v1/pages/?shmName=ring%201&format=rgba HTTP/1.1\r\nHost: 127.0.0.1\r\nTransfer-Encoding: chunked\r\nAuthorization: Bearer tok-99\r\n\r\n5\r\n{\"a\":\r\n2\r\n1}\r\n0\r\n\r\n"
+  let req: HttpReqHdr = http_parse_req_hdr(raw_http, 2097152u64)
+  fails = fails + t_assert(req.status == 1i64 && (req.flags & 1i64) == 1i64, "http chunked header parsed")
+  let m_s: String = http_slice_copy(raw_http, req.method_off, req.method_len)
+  let p_s: String = http_slice_copy(raw_http, req.path_off, req.path_len)
+  fails = fails + t_assert(t_str_eq_lit(m_s, "POST"), "http method POST")
+  fails = fails + t_assert(t_str_eq_lit(p_s, "/v1/pages"), "http path stripped trailing slash")
+  r6_free(m_s) r6_free(p_s)
+
+  let h_auth_k: str = "authorization"
+  let h_auth_v: String = http_get_header(raw_http, h_auth_k)
+  fails = fails + t_assert(t_str_eq_lit(h_auth_v, "Bearer tok-99"), "http case-insensitive header")
+  r6_free(h_auth_k) r6_free(h_auth_v)
+
+  let body_dec: String = http_decode_chunked(raw_http, req.body_off, 2097152u64)
+  fails = fails + t_assert(t_str_eq_lit(body_dec, "{\"a\":1}"), "http chunked body decoded")
+  r6_free(body_dec)
+
+  // Chunked oversize rejected
+  let body_over: String = http_decode_chunked(raw_http, req.body_off, 4u64)
+  fails = fails + t_assert(if u64(body_over) == 0u64 { 1i64 } else { 0i64 }, "http chunked oversize rejected")
+  r6_free(raw_http)
+
+  // Oversized Content-Length -> status == -2
+  let big_cl: str = "POST /v1/pages HTTP/1.1\r\nContent-Length: 16\r\n\r\n0123456789abcdef"
+  let req_big: HttpReqHdr = http_parse_req_hdr(big_cl, 8u64)
+  fails = fails + t_assert(req_big.status == -2i64, "http content-length oversize detected")
+  r6_free(big_cl)
+
+  // WebSocket Upgrade flag detection
+  let ws_req: str = "GET /v1/events HTTP/1.1\r\nUpgrade: WebSocket\r\nConnection: Upgrade\r\n\r\n"
+  let req_ws: HttpReqHdr = http_parse_req_hdr(ws_req, 1024u64)
+  fails = fails + t_assert(req_ws.status == 1i64 && (req_ws.flags & 2i64) == 2i64, "http ws upgrade flag")
+  r6_free(ws_req)
+
+  // Query string percent-decode
+  let q: str = "shmName=ring%201&format=rgba&note=a+b"
+  let qk1: str = "shmName"
+  let qv1: String = http_query_get(q, qk1)
+  fails = fails + t_assert(t_str_eq_lit(qv1, "ring 1"), "query %20 decode")
+  r6_free(qk1) r6_free(qv1)
+  let qk2: str = "note"
+  let qv2: String = http_query_get(q, qk2)
+  fails = fails + t_assert(t_str_eq_lit(qv2, "a b"), "query '+' decode")
+  r6_free(qk2) r6_free(qv2)
+  r6_free(q)
+
+  // 4. WebSocket unmasked server frame round-trip via FrameHdr (7-field sret ABI)
+  let pay: str = "hello-arcana-stage6"
+  let srv_frame: Handle = ws_encode_server_frame(1i64, pay)
+  let fh1: FrameHdr = ws_parse_frame_hdr(srv_frame)
+  fails = fails + t_assert(fh1.status == 1i64 && fh1.fin == 1i64 && fh1.opcode == 1i64 && fh1.masked == 0i64 && fh1.payload_len == 19u64, "ws unmasked FrameHdr sret")
+  let p1: String = ws_extract_payload(srv_frame, fh1.payload_off, fh1.payload_len, fh1.masked, fh1.mask_key)
+  fails = fails + t_assert(r6_str_eq(p1, pay) != 0i64, "ws unmasked payload exact")
+  r6_free(p1) r6_free(srv_frame)
+
+  // 5. WebSocket masked client frame round-trip (RFC 6455 XOR unmasking)
+  let cli_frame: Handle = ws_encode_client_masked_frame(1i64, 0x37FA213Du64, pay)
+  let fh2: FrameHdr = ws_parse_frame_hdr(cli_frame)
+  fails = fails + t_assert(fh2.status == 1i64 && fh2.fin == 1i64 && fh2.opcode == 1i64 && fh2.masked == 1i64 && fh2.mask_key == 0x37FA213Du64 && fh2.payload_off == 6u64 && fh2.payload_len == 19u64, "ws masked FrameHdr sret")
+  let p2: String = ws_extract_payload(cli_frame, fh2.payload_off, fh2.payload_len, fh2.masked, fh2.mask_key)
+  fails = fails + t_assert(r6_str_eq(p2, pay) != 0i64, "ws masked payload unmasked exact")
+  r6_free(p2) r6_free(cli_frame) r6_free(pay)
+
+  // 6. Extended 16-bit length (>= 126 bytes) masked WebSocket frame round-trip
+  let big_pay: Handle = r6_alloc(200u64)
+  let mut bi: u64 = 0u64
+  while bi < 200u64 {
+    r6_set8(big_pay, bi, i64(65u64 + (bi % 26u64)))
+    bi = bi + 1u64
+  }
+  let big_frame: Handle = ws_encode_client_masked_frame(2i64, 0xCAFEBABEu64, big_pay)
+  let fh3: FrameHdr = ws_parse_frame_hdr(big_frame)
+  fails = fails + t_assert(fh3.status == 1i64 && fh3.opcode == 2i64 && fh3.masked == 1i64 && fh3.payload_off == 8u64 && fh3.payload_len == 200u64, "ws 16-bit ext len FrameHdr")
+  let p3: String = ws_extract_payload(big_frame, fh3.payload_off, fh3.payload_len, fh3.masked, fh3.mask_key)
+  fails = fails + t_assert(r6_str_eq(p3, big_pay) != 0i64, "ws 16-bit ext len payload exact")
+  r6_free(p3) r6_free(big_frame) r6_free(big_pay)
+
+  // 7. Incomplete frame returns status == 0; invalid RSV bits & oversize 64-bit len return status == -1
+  let partial: Handle = r6_alloc(3u64)
+  r6_set8(partial, 0u64, 0x81i64)
+  r6_set8(partial, 1u64, 10i64)
+  r6_set8(partial, 2u64, 65i64)
+  let fh4: FrameHdr = ws_parse_frame_hdr(partial)
+  fails = fails + t_assert(fh4.status == 0i64, "ws incomplete frame -> status 0")
+  r6_free(partial)
+
+  let bad_rsv: Handle = r6_alloc(2u64)
+  r6_set8(bad_rsv, 0u64, 0xC1i64)
+  r6_set8(bad_rsv, 1u64, 0i64)
+  let fh5: FrameHdr = ws_parse_frame_hdr(bad_rsv)
+  fails = fails + t_assert(fh5.status == -1i64, "ws non-zero RSV bit rejected")
+  r6_free(bad_rsv)
+
+  let huge_ws: Handle = r6_alloc(10u64)
+  r6_set8(huge_ws, 0u64, 0x82i64)
+  r6_set8(huge_ws, 1u64, 127i64)
+  r6_set8(huge_ws, 2u64, 0i64) r6_set8(huge_ws, 3u64, 0i64) r6_set8(huge_ws, 4u64, 0i64) r6_set8(huge_ws, 5u64, 0i64)
+  r6_set8(huge_ws, 6u64, 0x02i64) r6_set8(huge_ws, 7u64, 0i64) r6_set8(huge_ws, 8u64, 0i64) r6_set8(huge_ws, 9u64, 0i64)
+  let fh6: FrameHdr = ws_parse_frame_hdr(huge_ws)
+  fails = fails + t_assert(fh6.status == -1i64, "ws 64-bit >16MiB payload rejected")
+  r6_free(huge_ws)
+
+  fails = fails + t_assert(if r6_vheap_live_handles() == 0u64 { 1i64 } else { 0i64 }, "http_ws suite zero vheap leaks")
+  return fails
+}
+
+fn test_zero_leak_stress() -> i64 {
+  let mut fails: i64 = 0i64
+  provide PolicyAudit { record: audit_noop } {
+    let mut i: i64 = 0i64
+    while i < 1000i64 {
+      let cdp: str = "{\"id\":9,\"method\":\"Page.navigate\",\"params\":{\"url\":\"https://example.com\"}}"
+      let hdr: CdpFrameHdr = json_parse_cdp_frame(cdp)
+      if hdr.ok != 1i64 || hdr.rpc_id != 9i64 { fails = fails + 1i64 }
+      let tok: str = "t-secret"
+      let auth: str = "Bearer t-secret"
+      let orig: str = "http://127.0.0.1:9222"
+      let folio: str = "https://example.com"
+      let d: Decision = policy_authorize_audited(tok, auth, orig, folio, 0i64)
+      if policy_decision_code(d) != 0i64 { fails = fails + 1i64 }
+
+      let pfx: str = "p:"
+      let ref_s: str = "f1e_p:e1"
+      let b_ref: String = policy_resolve_broker_ref(pfx, ref_s)
+      if u64(b_ref) == 0u64 { fails = fails + 1i64 } else { r6_free(b_ref) }
+
+      let k: str = "dGhlIHNhbXBsZSBub25jZQ=="
+      let a: String = ws_server_accept(k)
+      let fr: Handle = ws_encode_client_masked_frame(1i64, 0x11223344u64, a)
+      let fh: FrameHdr = ws_parse_frame_hdr(fr)
+      let out: String = ws_extract_payload(fr, fh.payload_off, fh.payload_len, fh.masked, fh.mask_key)
+      if r6_str_eq(out, a) == 0i64 { fails = fails + 1i64 }
+
+      r6_free(out) r6_free(fr) r6_free(a) r6_free(k)
+      r6_free(ref_s) r6_free(pfx)
+      r6_free(folio) r6_free(orig) r6_free(auth) r6_free(tok)
+      r6_free(cdp)
+      i = i + 1i64
+    }
+  }
+  fails = fails + t_assert(if r6_vheap_live_handles() == 0u64 { 1i64 } else { 0i64 }, "1000-iter stress zero vheap leaks")
+  return fails
+}
+
+fn main() -> i64 {
+  let mut fails: i64 = 0i64
+  fails = fails + test_policy_suite()
+  fails = fails + test_json_cdp_suite()
+  fails = fails + test_http_ws_suite()
+  fails = fails + test_zero_leak_stress()
+
+  let live: u64 = r6_vheap_live_handles()
+  if fails != 0i64 || live != 0u64 {
+    let err_msg: str = "Arcana Stage-6c tests FAILED"
+    r6_print_str(err_msg)
+    r6_free(err_msg)
+    r6_print_i64(fails)
+    r6_print_u64(live)
+    return 1i64
+  }
+
+  let ok_msg: str = "Arcana Runelle 2.0 Stage-6c tests: ALL PASSED (policy+Decision+PolicyAudit, JSON-RPC/CDP, HTTP/WS FrameHdr, 1000-iter stress, 0 vheap leaks)"
+  r6_print_str(ok_msg)
+  r6_free(ok_msg)
+  return 0i64
+}

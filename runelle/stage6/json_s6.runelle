@@ -1,0 +1,722 @@
+// Arcana Runelle 2.0 (Stage-6c): RFC 8259 JSON Validator, Zero-Copy CDP/JSON-RPC Framing & Serializer
+module json_s6
+
+extern fn r6_alloc(bytes: u64) -> Handle
+extern fn r6_realloc(h: Handle, bytes: u64) -> Handle
+extern fn r6_free(h: Handle) -> i64
+extern fn r6_len(h: Handle) -> u64
+extern fn r6_str_concat(a: str, b: str) -> String
+
+export enum JsonRes {
+  Ok(i64),
+  Err(i64),
+}
+
+// 8-field sret ABI struct for zero-copy JSON-RPC 2.0 / CDP frame metadata.
+export struct CdpFrameHdr {
+  ok: i64,
+  err_code: i64,
+  rpc_id: i64,
+  method_off: u64,
+  method_len: u64,
+  params_off: u64,
+  params_len: u64,
+  has_error: i64,
+}
+
+const JR_MAX_DEPTH: i64 = 64
+const JERR_EOF: i64 = 1001
+const JERR_TOKEN: i64 = 1002
+const JERR_STRING: i64 = 1003
+const JERR_NUMBER: i64 = 1004
+const JERR_SYNTAX: i64 = 1005
+const JERR_TRAILING: i64 = 1006
+const JERR_DEPTH: i64 = 1007
+
+fn j_to_lower(c: i64) -> i64 {
+  if c >= 65i64 && c <= 90i64 { return c + 32i64 }
+  return c
+}
+
+fn j_hex_val(c: i64) -> i64 {
+  if c >= 48i64 && c <= 57i64 { return c - 48i64 }
+  if c >= 97i64 && c <= 102i64 { return c - 87i64 }
+  if c >= 65i64 && c <= 70i64 { return c - 55i64 }
+  return -1i64
+}
+
+fn j_hex_char(v: i64) -> i64 {
+  if v < 10i64 { return 48i64 + v }
+  return 87i64 + v
+}
+
+fn j_skip_ws(p: u64, pos: u64, n: u64) -> u64 {
+  let mut i: u64 = pos
+  while i < n {
+    let c: i64 = ptr_get8(p, i, n)
+    if c == 32i64 || c == 9i64 || c == 10i64 || c == 13i64 {
+      i = i + 1u64
+    } else {
+      break
+    }
+  }
+  return i
+}
+
+fn j_parse_hex4(p: u64, pos: u64, n: u64) -> i64 {
+  if pos + 4u64 > n { return -1i64 }
+  let h0: i64 = j_hex_val(ptr_get8(p, pos, n))
+  let h1: i64 = j_hex_val(ptr_get8(p, pos + 1u64, n))
+  let h2: i64 = j_hex_val(ptr_get8(p, pos + 2u64, n))
+  let h3: i64 = j_hex_val(ptr_get8(p, pos + 3u64, n))
+  if h0 < 0i64 || h1 < 0i64 || h2 < 0i64 || h3 < 0i64 { return -1i64 }
+  return (h0 << 12u64) | (h1 << 8u64) | (h2 << 4u64) | h3
+}
+
+fn j_scan_string(p: u64, pos: u64, n: u64) -> JsonRes {
+  if pos >= n || ptr_get8(p, pos, n) != 34i64 {
+    return JsonRes::Err(JERR_STRING)
+  }
+  let mut i: u64 = pos + 1u64
+  while i < n {
+    let c: i64 = ptr_get8(p, i, n)
+    if c == 34i64 {
+      return JsonRes::Ok(i64(i + 1u64))
+    }
+    if c < 32i64 {
+      return JsonRes::Err(JERR_STRING)
+    }
+    if c == 92i64 {
+      i = i + 1u64
+      if i >= n { return JsonRes::Err(JERR_STRING) }
+      let esc: i64 = ptr_get8(p, i, n)
+      i = i + 1u64
+      if esc == 34i64 || esc == 92i64 || esc == 47i64 || esc == 98i64 || esc == 102i64 || esc == 110i64 || esc == 114i64 || esc == 116i64 {
+        // valid single-char escape
+      } else if esc == 117i64 {
+        let cp: i64 = j_parse_hex4(p, i, n)
+        if cp < 0i64 { return JsonRes::Err(JERR_STRING) }
+        i = i + 4u64
+        if cp >= 0xD800i64 && cp <= 0xDBFFi64 {
+          if i + 6u64 > n || ptr_get8(p, i, n) != 92i64 || ptr_get8(p, i + 1u64, n) != 117i64 {
+            return JsonRes::Err(JERR_STRING)
+          }
+          let lo: i64 = j_parse_hex4(p, i + 2u64, n)
+          if lo < 0xDC00i64 || lo > 0xDFFFi64 {
+            return JsonRes::Err(JERR_STRING)
+          }
+          i = i + 6u64
+        } else if cp >= 0xDC00i64 && cp <= 0xDFFFi64 {
+          return JsonRes::Err(JERR_STRING)
+        }
+      } else {
+        return JsonRes::Err(JERR_STRING)
+      }
+    } else {
+      i = i + 1u64
+    }
+  }
+  return JsonRes::Err(JERR_STRING)
+}
+
+fn j_scan_number(p: u64, pos: u64, n: u64) -> JsonRes {
+  let mut i: u64 = pos
+  if i < n && ptr_get8(p, i, n) == 45i64 { i = i + 1u64 }
+  if i >= n { return JsonRes::Err(JERR_NUMBER) }
+  let first: i64 = ptr_get8(p, i, n)
+  if first < 48i64 || first > 57i64 { return JsonRes::Err(JERR_NUMBER) }
+  if first == 48i64 {
+    i = i + 1u64
+    if i < n {
+      let nx: i64 = ptr_get8(p, i, n)
+      if nx >= 48i64 && nx <= 57i64 { return JsonRes::Err(JERR_NUMBER) }
+    }
+  } else {
+    while i < n {
+      let ch: i64 = ptr_get8(p, i, n)
+      if ch < 48i64 || ch > 57i64 { break }
+      i = i + 1u64
+    }
+  }
+  if i < n && ptr_get8(p, i, n) == 46i64 {
+    i = i + 1u64
+    if i >= n { return JsonRes::Err(JERR_NUMBER) }
+    let fc: i64 = ptr_get8(p, i, n)
+    if fc < 48i64 || fc > 57i64 { return JsonRes::Err(JERR_NUMBER) }
+    while i < n {
+      let ch: i64 = ptr_get8(p, i, n)
+      if ch < 48i64 || ch > 57i64 { break }
+      i = i + 1u64
+    }
+  }
+  if i < n {
+    let ec: i64 = ptr_get8(p, i, n)
+    if ec == 101i64 || ec == 69i64 {
+      i = i + 1u64
+      if i < n {
+        let sc: i64 = ptr_get8(p, i, n)
+        if sc == 43i64 || sc == 45i64 { i = i + 1u64 }
+      }
+      if i >= n { return JsonRes::Err(JERR_NUMBER) }
+      let dc: i64 = ptr_get8(p, i, n)
+      if dc < 48i64 || dc > 57i64 { return JsonRes::Err(JERR_NUMBER) }
+      while i < n {
+        let ch: i64 = ptr_get8(p, i, n)
+        if ch < 48i64 || ch > 57i64 { break }
+        i = i + 1u64
+      }
+    }
+  }
+  return JsonRes::Ok(i64(i))
+}
+
+fn j_scan_val(p: u64, pos: u64, n: u64, depth: i64) -> JsonRes {
+  if depth > JR_MAX_DEPTH { return JsonRes::Err(JERR_DEPTH) }
+  let i: u64 = j_skip_ws(p, pos, n)
+  if i >= n { return JsonRes::Err(JERR_EOF) }
+  let c: i64 = ptr_get8(p, i, n)
+  if c == 34i64 { return j_scan_string(p, i, n) }
+  if c == 45i64 || (c >= 48i64 && c <= 57i64) { return j_scan_number(p, i, n) }
+  if c == 116i64 {
+    if i + 4u64 <= n && ptr_get8(p, i + 1u64, n) == 114i64 && ptr_get8(p, i + 2u64, n) == 117i64 && ptr_get8(p, i + 3u64, n) == 101i64 {
+      return JsonRes::Ok(i64(i + 4u64))
+    }
+    return JsonRes::Err(JERR_TOKEN)
+  }
+  if c == 102i64 {
+    if i + 5u64 <= n && ptr_get8(p, i + 1u64, n) == 97i64 && ptr_get8(p, i + 2u64, n) == 108i64 && ptr_get8(p, i + 3u64, n) == 115i64 && ptr_get8(p, i + 4u64, n) == 101i64 {
+      return JsonRes::Ok(i64(i + 5u64))
+    }
+    return JsonRes::Err(JERR_TOKEN)
+  }
+  if c == 110i64 {
+    if i + 4u64 <= n && ptr_get8(p, i + 1u64, n) == 117i64 && ptr_get8(p, i + 2u64, n) == 108i64 && ptr_get8(p, i + 3u64, n) == 108i64 {
+      return JsonRes::Ok(i64(i + 4u64))
+    }
+    return JsonRes::Err(JERR_TOKEN)
+  }
+  if c == 91i64 {
+    let mut cur: u64 = j_skip_ws(p, i + 1u64, n)
+    if cur < n && ptr_get8(p, cur, n) == 93i64 {
+      return JsonRes::Ok(i64(cur + 1u64))
+    }
+    while true {
+      let next_i: i64 = j_scan_val(p, cur, n, depth + 1i64)?
+      cur = j_skip_ws(p, u64(next_i), n)
+      if cur >= n { return JsonRes::Err(JERR_EOF) }
+      let sep: i64 = ptr_get8(p, cur, n)
+      if sep == 93i64 { return JsonRes::Ok(i64(cur + 1u64)) }
+      if sep == 44i64 {
+        cur = cur + 1u64
+      } else {
+        return JsonRes::Err(JERR_SYNTAX)
+      }
+    }
+  }
+  if c == 123i64 {
+    let mut cur: u64 = j_skip_ws(p, i + 1u64, n)
+    if cur < n && ptr_get8(p, cur, n) == 125i64 {
+      return JsonRes::Ok(i64(cur + 1u64))
+    }
+    while true {
+      cur = j_skip_ws(p, cur, n)
+      if cur >= n || ptr_get8(p, cur, n) != 34i64 { return JsonRes::Err(JERR_SYNTAX) }
+      let after_k: i64 = j_scan_string(p, cur, n)?
+      cur = j_skip_ws(p, u64(after_k), n)
+      if cur >= n || ptr_get8(p, cur, n) != 58i64 { return JsonRes::Err(JERR_SYNTAX) }
+      let after_v: i64 = j_scan_val(p, cur + 1u64, n, depth + 1i64)?
+      cur = j_skip_ws(p, u64(after_v), n)
+      if cur >= n { return JsonRes::Err(JERR_EOF) }
+      let sep: i64 = ptr_get8(p, cur, n)
+      if sep == 125i64 { return JsonRes::Ok(i64(cur + 1u64)) }
+      if sep == 44i64 {
+        cur = cur + 1u64
+      } else {
+        return JsonRes::Err(JERR_SYNTAX)
+      }
+    }
+  }
+  return JsonRes::Err(JERR_TOKEN)
+}
+
+// Strict RFC 8259 JSON validation via tethered zero-copy scanning & '?' propagation.
+export fn json_validate(src: str) -> JsonRes {
+  if u64(src) == 0u64 { return JsonRes::Err(JERR_EOF) }
+  tether src as p, n {
+    let end_i: i64 = j_scan_val(p, 0u64, n, 0i64)?
+    let tail: u64 = j_skip_ws(p, u64(end_i), n)
+    if tail != n {
+      return JsonRes::Err(JERR_TRAILING)
+    }
+    return JsonRes::Ok(i64(tail))
+  }
+  return JsonRes::Err(JERR_EOF)
+}
+
+export fn json_res_code(r: JsonRes) -> i64 {
+  return match r {
+    JsonRes::Ok(_) => 0i64,
+    JsonRes::Err(code) => code,
+  }
+}
+
+// Unescape a JSON string token starting at `tok_off` (pointing at opening '"') into an owned UTF-8 String.
+export fn json_unescape_at(src: str, tok_off: u64, tok_len: u64) -> String {
+  if u64(src) == 0u64 || tok_len < 2u64 { return Handle(0u64) }
+  let max_out: u64 = tok_len
+  let out: Handle = r6_alloc(max_out)
+  let mut w: u64 = 0u64
+  let mut ok: i64 = 1i64
+  tether src as p, n {
+    if tok_off + tok_len > n || ptr_get8(p, tok_off, n) != 34i64 {
+      ok = 0i64
+    } else {
+      tether out as dp, dn {
+        let mut i: u64 = tok_off + 1u64
+        let limit: u64 = tok_off + tok_len - 1u64
+        while i < limit {
+          let c: i64 = ptr_get8(p, i, n)
+          if c == 92i64 {
+            i = i + 1u64
+            if i >= limit { ok = 0i64 break }
+            let esc: i64 = ptr_get8(p, i, n)
+            i = i + 1u64
+            if esc == 34i64 { ptr_set8(dp, w, dn, 34i64) w = w + 1u64 }
+            else if esc == 92i64 { ptr_set8(dp, w, dn, 92i64) w = w + 1u64 }
+            else if esc == 47i64 { ptr_set8(dp, w, dn, 47i64) w = w + 1u64 }
+            else if esc == 98i64 { ptr_set8(dp, w, dn, 8i64) w = w + 1u64 }
+            else if esc == 102i64 { ptr_set8(dp, w, dn, 12i64) w = w + 1u64 }
+            else if esc == 110i64 { ptr_set8(dp, w, dn, 10i64) w = w + 1u64 }
+            else if esc == 114i64 { ptr_set8(dp, w, dn, 13i64) w = w + 1u64 }
+            else if esc == 116i64 { ptr_set8(dp, w, dn, 9i64) w = w + 1u64 }
+            else if esc == 117i64 {
+              let mut cp: i64 = j_parse_hex4(p, i, limit)
+              if cp < 0i64 { ok = 0i64 break }
+              i = i + 4u64
+              if cp >= 0xD800i64 && cp <= 0xDBFFi64 {
+                if i + 6u64 > limit || ptr_get8(p, i, n) != 92i64 || ptr_get8(p, i + 1u64, n) != 117i64 {
+                  ok = 0i64
+                  break
+                }
+                let lo: i64 = j_parse_hex4(p, i + 2u64, limit)
+                if lo < 0xDC00i64 || lo > 0xDFFFi64 { ok = 0i64 break }
+                i = i + 6u64
+                cp = 0x10000i64 + (((cp - 0xD800i64) << 10u64) | (lo - 0xDC00i64))
+              } else if cp >= 0xDC00i64 && cp <= 0xDFFFi64 {
+                ok = 0i64
+                break
+              }
+              let ucp: u64 = u64(cp)
+              if ucp < 128u64 {
+                ptr_set8(dp, w, dn, cp)
+                w = w + 1u64
+              } else if ucp < 2048u64 {
+                ptr_set8(dp, w, dn, i64(0xC0u64 | (ucp >> 6u64)))
+                ptr_set8(dp, w + 1u64, dn, i64(0x80u64 | (ucp & 63u64)))
+                w = w + 2u64
+              } else if ucp < 65536u64 {
+                ptr_set8(dp, w, dn, i64(0xE0u64 | (ucp >> 12u64)))
+                ptr_set8(dp, w + 1u64, dn, i64(0x80u64 | ((ucp >> 6u64) & 63u64)))
+                ptr_set8(dp, w + 2u64, dn, i64(0x80u64 | (ucp & 63u64)))
+                w = w + 3u64
+              } else {
+                ptr_set8(dp, w, dn, i64(0xF0u64 | (ucp >> 18u64)))
+                ptr_set8(dp, w + 1u64, dn, i64(0x80u64 | ((ucp >> 12u64) & 63u64)))
+                ptr_set8(dp, w + 2u64, dn, i64(0x80u64 | ((ucp >> 6u64) & 63u64)))
+                ptr_set8(dp, w + 3u64, dn, i64(0x80u64 | (ucp & 63u64)))
+                w = w + 4u64
+              }
+            } else {
+              ok = 0i64
+              break
+            }
+          } else {
+            ptr_set8(dp, w, dn, c)
+            w = w + 1u64
+            i = i + 1u64
+          }
+        }
+      }
+    }
+  }
+  if ok == 0i64 {
+    r6_free(out)
+    return Handle(0u64)
+  }
+  return r6_realloc(out, w)
+}
+
+fn j_key_eq_ci(p: u64, kstart: u64, kend: u64, n: u64, kp: u64, kn: u64) -> i64 {
+  // kstart points to '"', kend points just past closing '"'
+  if kend < kstart + 2u64 { return 0i64 }
+  let raw_len: u64 = (kend - kstart) - 2u64
+  if raw_len != kn { return 0i64 }
+  let mut i: u64 = 0u64
+  while i < kn {
+    let a: i64 = ptr_get8(p, kstart + 1u64 + i, n)
+    if a == 92i64 { return 0i64 }
+    let b: i64 = ptr_get8(kp, i, kn)
+    if j_to_lower(a) != j_to_lower(b) { return 0i64 }
+    i = i + 1u64
+  }
+  return 1i64
+}
+
+fn j_copy_slice(src: str, off: u64, slen: u64) -> String {
+  let out: Handle = r6_alloc(slen)
+  if slen == 0u64 { return out }
+  tether src as sp, sn {
+    tether out as dp, dn {
+      let mut i: u64 = 0u64
+      while i < slen {
+        ptr_set8(dp, i, dn, ptr_get8(sp, off + i, sn))
+        i = i + 1u64
+      }
+    }
+  }
+  return out
+}
+
+// Find top-level object member (case-insensitive) and return raw value token slice or Handle(0u64).
+export fn json_get_raw_ci(src: str, key: str) -> String {
+  if u64(src) == 0u64 || u64(key) == 0u64 { return Handle(0u64) }
+  let mut found: i64 = 0i64
+  let mut v_off: u64 = 0u64
+  let mut v_len: u64 = 0u64
+  tether src as p, n {
+    tether key as kp, kn {
+      let mut cur: u64 = j_skip_ws(p, 0u64, n)
+      if cur < n && ptr_get8(p, cur, n) == 123i64 {
+        cur = j_skip_ws(p, cur + 1u64, n)
+        while cur < n && ptr_get8(p, cur, n) != 125i64 {
+          let kstart: u64 = cur
+          let ke_i: i64 = match j_scan_string(p, cur, n) {
+            JsonRes::Ok(v) => v,
+            JsonRes::Err(_) => -1i64,
+          }
+          if ke_i < 0i64 { break }
+          let kend: u64 = u64(ke_i)
+          cur = j_skip_ws(p, kend, n)
+          if cur >= n || ptr_get8(p, cur, n) != 58i64 { break }
+          let vstart: u64 = j_skip_ws(p, cur + 1u64, n)
+          let ve_i: i64 = match j_scan_val(p, vstart, n, 1i64) {
+            JsonRes::Ok(v) => v,
+            JsonRes::Err(_) => -1i64,
+          }
+          if ve_i < 0i64 { break }
+          let vend: u64 = u64(ve_i)
+          if j_key_eq_ci(p, kstart, kend, n, kp, kn) != 0i64 {
+            found = 1i64
+            v_off = vstart
+            v_len = vend - vstart
+            break
+          }
+          cur = j_skip_ws(p, vend, n)
+          if cur < n && ptr_get8(p, cur, n) == 44i64 {
+            cur = j_skip_ws(p, cur + 1u64, n)
+          } else {
+            break
+          }
+        }
+      }
+    }
+  }
+  if found == 0i64 { return Handle(0u64) }
+  return j_copy_slice(src, v_off, v_len)
+}
+
+// Case-insensitive top-level string lookup with full escape + UTF-16 surrogate pair decoding.
+export fn json_get_str_ci(src: str, key: str) -> String {
+  let raw: String = json_get_raw_ci(src, key)
+  if u64(raw) == 0u64 { return Handle(0u64) }
+  let rlen: u64 = r6_len(raw)
+  let out: String = json_unescape_at(raw, 0u64, rlen)
+  r6_free(raw)
+  return out
+}
+
+fn j_parse_i64_slice(p: u64, off: u64, slen: u64, n: u64, def_val: i64) -> i64 {
+  if slen == 0u64 || off + slen > n { return def_val }
+  let mut i: u64 = off
+  let end: u64 = off + slen
+  let mut neg: i64 = 0i64
+  if ptr_get8(p, i, n) == 45i64 {
+    neg = 1i64
+    i = i + 1u64
+  }
+  if i >= end { return def_val }
+  let mut acc: i64 = 0i64
+  while i < end {
+    let ch: i64 = ptr_get8(p, i, n)
+    if ch < 48i64 || ch > 57i64 { return def_val }
+    let d: i64 = ch - 48i64
+    if acc < -922337203685477580i64 { return def_val }
+    if acc == -922337203685477580i64 {
+      if neg != 0i64 && d > 8i64 { return def_val }
+      if neg == 0i64 && d > 7i64 { return def_val }
+    }
+    acc = acc * 10i64 - d
+    i = i + 1u64
+  }
+  if neg != 0i64 { return acc }
+  return -acc
+}
+
+// Case-insensitive top-level 64-bit integer lookup.
+export fn json_get_i64_ci(src: str, key: str, default_val: i64) -> i64 {
+  let raw: String = json_get_raw_ci(src, key)
+  if u64(raw) == 0u64 { return default_val }
+  let mut out: i64 = default_val
+  tether raw as p, n {
+    out = j_parse_i64_slice(p, 0u64, n, n, default_val)
+  }
+  r6_free(raw)
+  return out
+}
+
+fn j_key_is_id(p: u64, ks: u64, ke: u64, n: u64) -> i64 {
+  if ke != ks + 4u64 { return 0i64 }
+  if j_to_lower(ptr_get8(p, ks + 1u64, n)) == 105i64 && j_to_lower(ptr_get8(p, ks + 2u64, n)) == 100i64 {
+    return 1i64
+  }
+  return 0i64
+}
+
+fn j_key_is_method(p: u64, ks: u64, ke: u64, n: u64) -> i64 {
+  if ke != ks + 8u64 { return 0i64 }
+  if j_to_lower(ptr_get8(p, ks + 1u64, n)) == 109i64 && j_to_lower(ptr_get8(p, ks + 2u64, n)) == 101i64 && j_to_lower(ptr_get8(p, ks + 3u64, n)) == 116i64 && j_to_lower(ptr_get8(p, ks + 4u64, n)) == 104i64 && j_to_lower(ptr_get8(p, ks + 5u64, n)) == 111i64 && j_to_lower(ptr_get8(p, ks + 6u64, n)) == 100i64 {
+    return 1i64
+  }
+  return 0i64
+}
+
+fn j_key_is_params(p: u64, ks: u64, ke: u64, n: u64) -> i64 {
+  if ke == ks + 8u64 {
+    if j_to_lower(ptr_get8(p, ks + 1u64, n)) == 112i64 && j_to_lower(ptr_get8(p, ks + 2u64, n)) == 97i64 && j_to_lower(ptr_get8(p, ks + 3u64, n)) == 114i64 && j_to_lower(ptr_get8(p, ks + 4u64, n)) == 97i64 && j_to_lower(ptr_get8(p, ks + 5u64, n)) == 109i64 && j_to_lower(ptr_get8(p, ks + 6u64, n)) == 115i64 {
+      return 1i64
+    }
+  }
+  if ke == ks + 12u64 {
+    if j_to_lower(ptr_get8(p, ks + 1u64, n)) == 112i64 && j_to_lower(ptr_get8(p, ks + 2u64, n)) == 97i64 && j_to_lower(ptr_get8(p, ks + 3u64, n)) == 114i64 && j_to_lower(ptr_get8(p, ks + 4u64, n)) == 97i64 && j_to_lower(ptr_get8(p, ks + 5u64, n)) == 109i64 && j_to_lower(ptr_get8(p, ks + 6u64, n)) == 101i64 && j_to_lower(ptr_get8(p, ks + 7u64, n)) == 116i64 && j_to_lower(ptr_get8(p, ks + 8u64, n)) == 101i64 && j_to_lower(ptr_get8(p, ks + 9u64, n)) == 114i64 && j_to_lower(ptr_get8(p, ks + 10u64, n)) == 115i64 {
+      return 1i64
+    }
+  }
+  return 0i64
+}
+
+fn j_key_is_error(p: u64, ks: u64, ke: u64, n: u64) -> i64 {
+  if ke != ks + 7u64 { return 0i64 }
+  if j_to_lower(ptr_get8(p, ks + 1u64, n)) == 101i64 && j_to_lower(ptr_get8(p, ks + 2u64, n)) == 114i64 && j_to_lower(ptr_get8(p, ks + 3u64, n)) == 114i64 && j_to_lower(ptr_get8(p, ks + 4u64, n)) == 111i64 && j_to_lower(ptr_get8(p, ks + 5u64, n)) == 114i64 {
+    return 1i64
+  }
+  return 0i64
+}
+
+// Zero-copy JSON-RPC 2.0 / CDP frame parser returning 8-field CdpFrameHdr (sret ABI).
+export fn json_parse_cdp_frame(src: str) -> CdpFrameHdr {
+  let vr: JsonRes = json_validate(src)
+  let vcode: i64 = json_res_code(vr)
+  if vcode != 0i64 {
+    return CdpFrameHdr {
+      ok: 0i64,
+      err_code: vcode,
+      rpc_id: -1i64,
+      method_off: 0u64,
+      method_len: 0u64,
+      params_off: 0u64,
+      params_len: 0u64,
+      has_error: 0i64,
+    }
+  }
+  let mut is_obj: i64 = 0i64
+  let mut rpc_id: i64 = -1i64
+  let mut method_off: u64 = 0u64
+  let mut method_len: u64 = 0u64
+  let mut params_off: u64 = 0u64
+  let mut params_len: u64 = 0u64
+  let mut has_error: i64 = 0i64
+  tether src as p, n {
+    let mut cur: u64 = j_skip_ws(p, 0u64, n)
+    if cur < n && ptr_get8(p, cur, n) == 123i64 {
+      is_obj = 1i64
+      cur = j_skip_ws(p, cur + 1u64, n)
+      while cur < n && ptr_get8(p, cur, n) != 125i64 {
+        let ks: u64 = cur
+        let ke_i: i64 = match j_scan_string(p, cur, n) {
+          JsonRes::Ok(v) => v,
+          JsonRes::Err(_) => -1i64,
+        }
+        if ke_i < 0i64 { break }
+        let ke: u64 = u64(ke_i)
+        cur = j_skip_ws(p, ke, n)
+        if cur >= n || ptr_get8(p, cur, n) != 58i64 { break }
+        let vs: u64 = j_skip_ws(p, cur + 1u64, n)
+        let ve_i: i64 = match j_scan_val(p, vs, n, 1i64) {
+          JsonRes::Ok(v) => v,
+          JsonRes::Err(_) => -1i64,
+        }
+        if ve_i < 0i64 { break }
+        let ve: u64 = u64(ve_i)
+        if j_key_is_id(p, ks, ke, n) != 0i64 {
+          rpc_id = j_parse_i64_slice(p, vs, ve - vs, n, -1i64)
+        } else if j_key_is_method(p, ks, ke, n) != 0i64 && ptr_get8(p, vs, n) == 34i64 {
+          method_off = vs
+          method_len = ve - vs
+        } else if j_key_is_params(p, ks, ke, n) != 0i64 {
+          params_off = vs
+          params_len = ve - vs
+        } else if j_key_is_error(p, ks, ke, n) != 0i64 {
+          has_error = 1i64
+        }
+        cur = j_skip_ws(p, ve, n)
+        if cur < n && ptr_get8(p, cur, n) == 44i64 {
+          cur = j_skip_ws(p, cur + 1u64, n)
+        } else {
+          break
+        }
+      }
+    }
+  }
+  if is_obj == 0i64 {
+    return CdpFrameHdr {
+      ok: 0i64,
+      err_code: JERR_SYNTAX,
+      rpc_id: -1i64,
+      method_off: 0u64,
+      method_len: 0u64,
+      params_off: 0u64,
+      params_len: 0u64,
+      has_error: 0i64,
+    }
+  }
+  return CdpFrameHdr {
+    ok: 1i64,
+    err_code: 0i64,
+    rpc_id: rpc_id,
+    method_off: method_off,
+    method_len: method_len,
+    params_off: params_off,
+    params_len: params_len,
+    has_error: has_error,
+  }
+}
+
+// RFC 8259 JSON string serializer (quotes + escapes).
+export fn json_escape_str(s: str) -> String {
+  let slen: u64 = if u64(s) != 0u64 { r6_len(s) } else { 0u64 }
+  // Worst case: every byte becomes \u00XX (6x) + 2 quotes
+  let out: Handle = r6_alloc(slen * 6u64 + 2u64)
+  let mut w: u64 = 0u64
+  tether out as dp, dn {
+    ptr_set8(dp, w, dn, 34i64)
+    w = w + 1u64
+    if slen > 0u64 {
+      tether s as sp, sn {
+        let mut i: u64 = 0u64
+        while i < sn {
+          let c: i64 = ptr_get8(sp, i, sn)
+          if c == 34i64 { ptr_set8(dp, w, dn, 92i64) ptr_set8(dp, w + 1u64, dn, 34i64) w = w + 2u64 }
+          else if c == 92i64 { ptr_set8(dp, w, dn, 92i64) ptr_set8(dp, w + 1u64, dn, 92i64) w = w + 2u64 }
+          else if c == 8i64 { ptr_set8(dp, w, dn, 92i64) ptr_set8(dp, w + 1u64, dn, 98i64) w = w + 2u64 }
+          else if c == 12i64 { ptr_set8(dp, w, dn, 92i64) ptr_set8(dp, w + 1u64, dn, 102i64) w = w + 2u64 }
+          else if c == 10i64 { ptr_set8(dp, w, dn, 92i64) ptr_set8(dp, w + 1u64, dn, 110i64) w = w + 2u64 }
+          else if c == 13i64 { ptr_set8(dp, w, dn, 92i64) ptr_set8(dp, w + 1u64, dn, 114i64) w = w + 2u64 }
+          else if c == 9i64 { ptr_set8(dp, w, dn, 92i64) ptr_set8(dp, w + 1u64, dn, 116i64) w = w + 2u64 }
+          else if c < 32i64 {
+            ptr_set8(dp, w, dn, 92i64)
+            ptr_set8(dp, w + 1u64, dn, 117i64)
+            ptr_set8(dp, w + 2u64, dn, 48i64)
+            ptr_set8(dp, w + 3u64, dn, 48i64)
+            ptr_set8(dp, w + 4u64, dn, j_hex_char(i64((u64(c) >> 4u64) & 15u64)))
+            ptr_set8(dp, w + 5u64, dn, j_hex_char(c & 15i64))
+            w = w + 6u64
+          } else {
+            ptr_set8(dp, w, dn, c)
+            w = w + 1u64
+          }
+          i = i + 1u64
+        }
+      }
+    }
+    ptr_set8(dp, w, dn, 34i64)
+    w = w + 1u64
+  }
+  return r6_realloc(out, w)
+}
+
+fn j_i64_to_str(v: i64) -> String {
+  if v == 0i64 { return "0" }
+  let tmp: Handle = r6_alloc(32u64)
+  let mut neg: i64 = 0i64
+  let mut uv: u64 = 0u64
+  if v < 0i64 {
+    neg = 1i64
+    uv = 0u64 - u64(v)
+  } else {
+    uv = u64(v)
+  }
+  let mut len: u64 = 0u64
+  tether tmp as tp, tn {
+    while uv > 0u64 {
+      let d: u64 = uv % 10u64
+      ptr_set8(tp, len, tn, i64(48u64 + d))
+      len = len + 1u64
+      uv = uv / 10u64
+    }
+    if neg != 0i64 {
+      ptr_set8(tp, len, tn, 45i64)
+      len = len + 1u64
+    }
+  }
+  let out: Handle = r6_alloc(len)
+  tether tmp as tp, tn {
+    tether out as dp, dn {
+      let mut i: u64 = 0u64
+      while i < len {
+        ptr_set8(dp, i, dn, ptr_get8(tp, (len - 1u64) - i, tn))
+        i = i + 1u64
+      }
+    }
+  }
+  r6_free(tmp)
+  return out
+}
+
+// Build canonical CDP / JSON-RPC 2.0 request frame: {"id":<id>,"method":"<esc>","params":<raw>}
+export fn json_build_cdp_request(rpc_id: i64, method: str, params_raw: str) -> String {
+  let s0: str = "{\"id\":"
+  let sid: String = j_i64_to_str(rpc_id)
+  let s1: str = ",\"method\":"
+  let sm: String = json_escape_str(method)
+  let s2: str = ",\"params\":"
+  let s3: str = "}"
+
+  let c1: String = r6_str_concat(s0, sid)
+  let c2: String = r6_str_concat(c1, s1)
+  let c3: String = r6_str_concat(c2, sm)
+  let c4: String = r6_str_concat(c3, s2)
+  let c5: String = r6_str_concat(c4, params_raw)
+  let out: String = r6_str_concat(c5, s3)
+
+  r6_free(s0) r6_free(sid) r6_free(s1) r6_free(sm) r6_free(s2) r6_free(s3)
+  r6_free(c1) r6_free(c2) r6_free(c3) r6_free(c4) r6_free(c5)
+  return out
+}
+
+// Build Arcana Page API v1 JSON error body: {"error":{"code":...,"message":...}}
+export fn json_build_error_body(code: str, msg: str) -> String {
+  let s0: str = "{\"error\":{\"code\":"
+  let ec: String = json_escape_str(code)
+  let s1: str = ",\"message\":"
+  let em: String = json_escape_str(msg)
+  let s2: str = "}}"
+
+  let c1: String = r6_str_concat(s0, ec)
+  let c2: String = r6_str_concat(c1, s1)
+  let c3: String = r6_str_concat(c2, em)
+  let out: String = r6_str_concat(c3, s2)
+
+  r6_free(s0) r6_free(ec) r6_free(s1) r6_free(em) r6_free(s2)
+  r6_free(c1) r6_free(c2) r6_free(c3)
+  return out
+}
