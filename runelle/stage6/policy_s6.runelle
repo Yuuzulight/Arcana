@@ -1,0 +1,614 @@
+// Arcana Runelle 2.0 (Stage-6c): Security Policy, Decision ADT, Lexical Audit & Ref Rewriting
+module policy_s6
+
+extern fn r6_alloc(bytes: u64) -> Handle
+extern fn r6_free(h: Handle) -> i64
+extern fn r6_len(h: Handle) -> u64
+extern fn r6_str_eq(a: str, b: str) -> i64
+extern fn r6_str_concat(a: str, b: str) -> String
+
+export enum Decision {
+  Allow,
+  Deny(i64),
+  Prompt(i64),
+}
+
+export service PolicyAudit {
+  fn record(kind: i64, code: i64) -> i64
+}
+
+// Canonical policy reason codes
+const DENY_MISSING_AUTH: i64 = 4010
+const DENY_BAD_SCHEME: i64 = 4011
+const DENY_TOKEN_MISMATCH: i64 = 4012
+const DENY_ORIGIN_INVALID: i64 = 4030
+const DENY_ORIGIN_FOREIGN: i64 = 4031
+const DENY_FOLIO_SCHEME: i64 = 4032
+const DENY_FOLIO_QUERY_FRAG: i64 = 4033
+const DENY_FALLBACK_SCHEME: i64 = 4034
+const PROMPT_PRIVATE_HTTP: i64 = 2001
+
+fn pol_is_alpha(c: i64) -> i64 {
+  if (c >= 65i64 && c <= 90i64) || (c >= 97i64 && c <= 122i64) { return 1i64 }
+  return 0i64
+}
+
+fn pol_is_scheme_char(c: i64) -> i64 {
+  if pol_is_alpha(c) != 0i64 { return 1i64 }
+  if c >= 48i64 && c <= 57i64 { return 1i64 }
+  if c == 43i64 || c == 45i64 || c == 46i64 { return 1i64 }
+  return 0i64
+}
+
+fn pol_to_lower(c: i64) -> i64 {
+  if c >= 65i64 && c <= 90i64 { return c + 32i64 }
+  return c
+}
+
+fn pol_is_ws(c: i64) -> i64 {
+  if c == 32i64 || c == 9i64 || c == 10i64 || c == 13i64 { return 1i64 }
+  return 0i64
+}
+
+fn pol_slice_copy(src: str, start: u64, end: u64) -> String {
+  let out_len: u64 = if end > start { end - start } else { 0u64 }
+  let out: Handle = r6_alloc(out_len)
+  if out_len == 0u64 { return out }
+  tether src as sp, sn {
+    tether out as dp, dn {
+      let mut i: u64 = 0u64
+      while i < out_len {
+        ptr_set8(dp, i, dn, ptr_get8(sp, start + i, sn))
+        i = i + 1u64
+      }
+    }
+  }
+  return out
+}
+
+fn pol_slice_lower(src: str, start: u64, end: u64) -> String {
+  let out_len: u64 = if end > start { end - start } else { 0u64 }
+  let out: Handle = r6_alloc(out_len)
+  if out_len == 0u64 { return out }
+  tether src as sp, sn {
+    tether out as dp, dn {
+      let mut i: u64 = 0u64
+      while i < out_len {
+        ptr_set8(dp, i, dn, pol_to_lower(ptr_get8(sp, start + i, sn)))
+        i = i + 1u64
+      }
+    }
+  }
+  return out
+}
+
+fn pol_str_eq_ci_lit(a: str, lower_lit: str) -> i64 {
+  if u64(a) == 0u64 || u64(lower_lit) == 0u64 { return 0i64 }
+  let la: u64 = r6_len(a)
+  let lb: u64 = r6_len(lower_lit)
+  if la != lb { return 0i64 }
+  let mut same: i64 = 1i64
+  tether a as ap, an {
+    tether lower_lit as bp, bn {
+      let mut i: u64 = 0u64
+      while i < an {
+        if pol_to_lower(ptr_get8(ap, i, an)) != ptr_get8(bp, i, bn) {
+          same = 0i64
+          break
+        }
+        i = i + 1u64
+      }
+    }
+  }
+  return same
+}
+
+// Parse host out of authority substring [auth_start, auth_end). Returns owned host String or Handle(0u64).
+fn pol_extract_auth_host(uri: str, auth_start: u64, auth_end: u64) -> String {
+  if auth_start >= auth_end { return Handle(0u64) }
+  let mut host_start: u64 = auth_start
+  let mut host_end: u64 = auth_start
+  let mut valid: i64 = 1i64
+  tether uri as p, n {
+    let mut k: u64 = auth_start
+    while k < auth_end {
+      let ch: i64 = ptr_get8(p, k, n)
+      if ch == 64i64 || ch <= 32i64 || ch >= 127i64 || ch == 92i64 {
+        valid = 0i64
+        break
+      }
+      k = k + 1u64
+    }
+    if valid != 0i64 {
+      if ptr_get8(p, auth_start, n) == 91i64 {
+        // Bracketed IPv6 literal, e.g. [::1] or [::1]:8080
+        let mut rb: u64 = 0u64
+        let mut found_rb: i64 = 0i64
+        k = auth_start + 1u64
+        while k < auth_end {
+          if ptr_get8(p, k, n) == 93i64 {
+            rb = k
+            found_rb = 1i64
+            break
+          }
+          k = k + 1u64
+        }
+        if found_rb == 0i64 || rb <= auth_start + 1u64 {
+          valid = 0i64
+        } else {
+          if rb + 1u64 < auth_end {
+            if ptr_get8(p, rb + 1u64, n) != 58i64 {
+              valid = 0i64
+            } else {
+              let mut pp: u64 = rb + 2u64
+              if pp >= auth_end {
+                valid = 0i64
+              } else {
+                while pp < auth_end {
+                  let pc: i64 = ptr_get8(p, pp, n)
+                  if pc < 48i64 || pc > 57i64 {
+                    valid = 0i64
+                    break
+                  }
+                  pp = pp + 1u64
+                }
+              }
+            }
+          }
+          host_start = auth_start
+          host_end = rb + 1u64
+        }
+      } else {
+        let mut colon: u64 = auth_end
+        let mut has_colon: i64 = 0i64
+        k = auth_start
+        while k < auth_end {
+          if ptr_get8(p, k, n) == 58i64 {
+            colon = k
+            has_colon = 1i64
+            break
+          }
+          k = k + 1u64
+        }
+        let h_end: u64 = if has_colon != 0i64 { colon } else { auth_end }
+        if h_end <= auth_start {
+          valid = 0i64
+        } else {
+          if has_colon != 0i64 {
+            let mut pp: u64 = colon + 1u64
+            if pp >= auth_end {
+              valid = 0i64
+            } else {
+              while pp < auth_end {
+                let pc: i64 = ptr_get8(p, pp, n)
+                if pc < 48i64 || pc > 57i64 {
+                  valid = 0i64
+                  break
+                }
+                pp = pp + 1u64
+              }
+            }
+          }
+          host_start = auth_start
+          host_end = h_end
+        }
+      }
+    }
+  }
+  if valid == 0i64 { return Handle(0u64) }
+  return pol_slice_copy(uri, host_start, host_end)
+}
+
+fn pol_is_loopback_host(host: str) -> i64 {
+  if u64(host) == 0u64 { return 0i64 }
+  let lit_v4: str = "127.0.0.1"
+  let eq_v4: i64 = r6_str_eq(host, lit_v4)
+  r6_free(lit_v4)
+  if eq_v4 != 0i64 { return 1i64 }
+
+  let lit_lh: str = "localhost"
+  let eq_lh: i64 = pol_str_eq_ci_lit(host, lit_lh)
+  r6_free(lit_lh)
+  if eq_lh != 0i64 { return 1i64 }
+
+  let lit_v6b: str = "[::1]"
+  let eq_v6b: i64 = r6_str_eq(host, lit_v6b)
+  r6_free(lit_v6b)
+  if eq_v6b != 0i64 { return 1i64 }
+
+  let lit_v6: str = "::1"
+  let eq_v6: i64 = r6_str_eq(host, lit_v6)
+  r6_free(lit_v6)
+  if eq_v6 != 0i64 { return 1i64 }
+
+  return 0i64
+}
+
+// Constant-time Bearer token check using tethered byte loads.
+export fn policy_check_bearer(expected: str, auth_hdr: str) -> Decision {
+  if u64(expected) == 0u64 || u64(auth_hdr) == 0u64 {
+    return Decision::Deny(DENY_MISSING_AUTH)
+  }
+  let en: u64 = r6_len(expected)
+  let an: u64 = r6_len(auth_hdr)
+  if en == 0u64 || an == 0u64 {
+    return Decision::Deny(DENY_MISSING_AUTH)
+  }
+  if an < 7u64 {
+    return Decision::Deny(DENY_BAD_SCHEME)
+  }
+  let mut bad_scheme: i64 = 0i64
+  let mut diff: u64 = 0u64
+  tether auth_hdr as ap, alen {
+    if ptr_get8(ap, 0u64, alen) != 66i64 || ptr_get8(ap, 1u64, alen) != 101i64 || ptr_get8(ap, 2u64, alen) != 97i64 || ptr_get8(ap, 3u64, alen) != 114i64 || ptr_get8(ap, 4u64, alen) != 101i64 || ptr_get8(ap, 5u64, alen) != 114i64 || ptr_get8(ap, 6u64, alen) != 32i64 {
+      bad_scheme = 1i64
+    } else {
+      tether expected as ep, elen {
+        let tok_len: u64 = alen - 7u64
+        diff = tok_len ^ elen
+        let mut i: u64 = 0u64
+        while i < elen {
+          let a_byte: u64 = if i < tok_len { u64(ptr_get8(ap, 7u64 + i, alen)) } else { 0u64 }
+          let e_byte: u64 = u64(ptr_get8(ep, i, elen))
+          diff = diff | (a_byte ^ e_byte)
+          i = i + 1u64
+        }
+      }
+    }
+  }
+  if bad_scheme != 0i64 { return Decision::Deny(DENY_BAD_SCHEME) }
+  if diff != 0u64 { return Decision::Deny(DENY_TOKEN_MISMATCH) }
+  return Decision::Allow
+}
+
+// Match ArcanaApiServer.AllowedOrigin:
+// Missing/blank Origin allowed; otherwise absolute URI with loopback host.
+export fn policy_check_origin(origin_hdr: str) -> Decision {
+  if u64(origin_hdr) == 0u64 { return Decision::Allow }
+  let n: u64 = r6_len(origin_hdr)
+  if n == 0u64 { return Decision::Allow }
+  let mut all_blank: i64 = 1i64
+  let mut scheme_end: u64 = 0u64
+  let mut auth_start: u64 = 0u64
+  let mut auth_end: u64 = 0u64
+  let mut syntax_ok: i64 = 0i64
+  tether origin_hdr as p, len {
+    let mut k: u64 = 0u64
+    while k < len {
+      if pol_is_ws(ptr_get8(p, k, len)) == 0i64 {
+        all_blank = 0i64
+        break
+      }
+      k = k + 1u64
+    }
+    if all_blank == 0i64 && pol_is_alpha(ptr_get8(p, 0u64, len)) != 0i64 {
+      let mut i: u64 = 1u64
+      while i < len && pol_is_scheme_char(ptr_get8(p, i, len)) != 0i64 {
+        i = i + 1u64
+      }
+      if i + 2u64 < len && ptr_get8(p, i, len) == 58i64 && ptr_get8(p, i + 1u64, len) == 47i64 && ptr_get8(p, i + 2u64, len) == 47i64 {
+        scheme_end = i
+        auth_start = i + 3u64
+        let mut ae: u64 = auth_start
+        while ae < len {
+          let c: i64 = ptr_get8(p, ae, len)
+          if c == 47i64 || c == 63i64 || c == 35i64 { break }
+          ae = ae + 1u64
+        }
+        auth_end = ae
+        syntax_ok = 1i64
+      }
+    }
+  }
+  if all_blank != 0i64 { return Decision::Allow }
+  let _se: u64 = scheme_end
+  if syntax_ok == 0i64 { return Decision::Deny(DENY_ORIGIN_INVALID) }
+  let host: String = pol_extract_auth_host(origin_hdr, auth_start, auth_end)
+  if u64(host) == 0u64 { return Decision::Deny(DENY_ORIGIN_INVALID) }
+  let ok: i64 = pol_is_loopback_host(host)
+  r6_free(host)
+  if ok != 0i64 { return Decision::Allow }
+  return Decision::Deny(DENY_ORIGIN_FOREIGN)
+}
+
+// Folio allowed-origin validation:
+// - "https://*" -> Allow
+// - "https://<host>[/path]" (no query/frag/userinfo) -> Allow
+// - "http://<loopback>[/path]" -> Allow if allow_private != 0, else Prompt(2001)
+// - non-loopback http://, userinfo, query, fragment, other schemes -> Deny
+export fn policy_check_folio_origin(origin: str, allow_private: i64) -> Decision {
+  if u64(origin) == 0u64 { return Decision::Deny(DENY_ORIGIN_INVALID) }
+  let n: u64 = r6_len(origin)
+  if n == 0u64 { return Decision::Deny(DENY_ORIGIN_INVALID) }
+
+  let wild: str = "https://*"
+  let is_wild: i64 = pol_str_eq_ci_lit(origin, wild)
+  r6_free(wild)
+  if is_wild != 0i64 { return Decision::Allow }
+
+  let mut scheme_end: u64 = 0u64
+  let mut auth_start: u64 = 0u64
+  let mut auth_end: u64 = 0u64
+  let mut syntax_err: i64 = 0i64
+  tether origin as p, len {
+    if pol_is_alpha(ptr_get8(p, 0u64, len)) == 0i64 {
+      syntax_err = DENY_ORIGIN_INVALID
+    } else {
+      let mut i: u64 = 1u64
+      while i < len && pol_is_scheme_char(ptr_get8(p, i, len)) != 0i64 {
+        i = i + 1u64
+      }
+      if i + 2u64 >= len || ptr_get8(p, i, len) != 58i64 || ptr_get8(p, i + 1u64, len) != 47i64 || ptr_get8(p, i + 2u64, len) != 47i64 {
+        syntax_err = DENY_ORIGIN_INVALID
+      } else {
+        scheme_end = i
+        auth_start = i + 3u64
+        let mut ae: u64 = auth_start
+        while ae < len {
+          let c: i64 = ptr_get8(p, ae, len)
+          if c == 47i64 { break }
+          if c == 63i64 || c == 35i64 {
+            syntax_err = DENY_FOLIO_QUERY_FRAG
+            break
+          }
+          ae = ae + 1u64
+        }
+        auth_end = ae
+        if syntax_err == 0i64 {
+          let mut k: u64 = auth_end
+          while k < len {
+            let c: i64 = ptr_get8(p, k, len)
+            if c == 63i64 || c == 35i64 {
+              syntax_err = DENY_FOLIO_QUERY_FRAG
+              break
+            }
+            k = k + 1u64
+          }
+        }
+      }
+    }
+  }
+  if syntax_err != 0i64 { return Decision::Deny(syntax_err) }
+
+  let scheme: String = pol_slice_lower(origin, 0u64, scheme_end)
+  let lit_https: str = "https"
+  let lit_http: str = "http"
+  let is_https: i64 = r6_str_eq(scheme, lit_https)
+  let is_http: i64 = r6_str_eq(scheme, lit_http)
+  r6_free(lit_https)
+  r6_free(lit_http)
+  r6_free(scheme)
+
+  if is_https == 0i64 && is_http == 0i64 {
+    return Decision::Deny(DENY_FOLIO_SCHEME)
+  }
+
+  let host: String = pol_extract_auth_host(origin, auth_start, auth_end)
+  if u64(host) == 0u64 { return Decision::Deny(DENY_ORIGIN_INVALID) }
+
+  if is_https != 0i64 {
+    r6_free(host)
+    return Decision::Allow
+  }
+
+  let lb: i64 = pol_is_loopback_host(host)
+  r6_free(host)
+  if lb == 0i64 { return Decision::Deny(DENY_FOLIO_SCHEME) }
+  if allow_private != 0i64 { return Decision::Allow }
+  return Decision::Prompt(PROMPT_PRIVATE_HTTP)
+}
+
+// Fallback URL validation: only absolute http/https URLs with non-empty valid host.
+export fn policy_check_fallback_url(url: str) -> Decision {
+  if u64(url) == 0u64 { return Decision::Deny(DENY_FALLBACK_SCHEME) }
+  let n: u64 = r6_len(url)
+  if n == 0u64 { return Decision::Deny(DENY_FALLBACK_SCHEME) }
+  let mut scheme_end: u64 = 0u64
+  let mut auth_start: u64 = 0u64
+  let mut auth_end: u64 = 0u64
+  let mut ok_syntax: i64 = 0i64
+  tether url as p, len {
+    if pol_is_alpha(ptr_get8(p, 0u64, len)) != 0i64 {
+      let mut i: u64 = 1u64
+      while i < len && pol_is_scheme_char(ptr_get8(p, i, len)) != 0i64 {
+        i = i + 1u64
+      }
+      if i + 2u64 < len && ptr_get8(p, i, len) == 58i64 && ptr_get8(p, i + 1u64, len) == 47i64 && ptr_get8(p, i + 2u64, len) == 47i64 {
+        scheme_end = i
+        auth_start = i + 3u64
+        let mut ae: u64 = auth_start
+        while ae < len {
+          let c: i64 = ptr_get8(p, ae, len)
+          if c == 47i64 || c == 63i64 || c == 35i64 { break }
+          ae = ae + 1u64
+        }
+        auth_end = ae
+        ok_syntax = 1i64
+      }
+    }
+  }
+  if ok_syntax == 0i64 { return Decision::Deny(DENY_FALLBACK_SCHEME) }
+  let scheme: String = pol_slice_lower(url, 0u64, scheme_end)
+  let lit_http: str = "http"
+  let lit_https: str = "https"
+  let ok_sc: i64 = if r6_str_eq(scheme, lit_http) != 0i64 || r6_str_eq(scheme, lit_https) != 0i64 { 1i64 } else { 0i64 }
+  r6_free(lit_http)
+  r6_free(lit_https)
+  r6_free(scheme)
+  if ok_sc == 0i64 { return Decision::Deny(DENY_FALLBACK_SCHEME) }
+  let host: String = pol_extract_auth_host(url, auth_start, auth_end)
+  if u64(host) == 0u64 { return Decision::Deny(DENY_FALLBACK_SCHEME) }
+  let hlen: u64 = r6_len(host)
+  r6_free(host)
+  if hlen == 0u64 { return Decision::Deny(DENY_FALLBACK_SCHEME) }
+  return Decision::Allow
+}
+
+// Composite authorization pipeline using '?' early-return propagation & PolicyAudit service.
+export fn policy_authorize_request(expected_tok: str, auth_hdr: str, origin_hdr: str, folio_origin: str, allow_private: i64) -> Decision {
+  let _a: i64 = policy_check_bearer(expected_tok, auth_hdr)?
+  let _b: i64 = policy_check_origin(origin_hdr)?
+  let _c: i64 = policy_check_folio_origin(folio_origin, allow_private)?
+  let _r: i64 = PolicyAudit::record(1i64, 200i64)
+  return Decision::Allow
+}
+
+// Audited wrapper using exhaustive match on Decision to record Allow/Deny/Prompt events.
+export fn policy_authorize_audited(expected_tok: str, auth_hdr: str, origin_hdr: str, folio_origin: str, allow_private: i64) -> Decision {
+  let d: Decision = policy_authorize_request(expected_tok, auth_hdr, origin_hdr, folio_origin, allow_private)
+  return match d {
+    Decision::Allow => Decision::Allow,
+    Decision::Deny(code) => {
+      let _r: i64 = PolicyAudit::record(2i64, code)
+      Decision::Deny(code)
+    },
+    Decision::Prompt(code) => {
+      let _r: i64 = PolicyAudit::record(3i64, code)
+      Decision::Prompt(code)
+    },
+  }
+}
+
+// Exercises '?' unwinding an active tether (so caller can safely r6_free scratch afterwards!).
+export fn policy_authorize_tethered_probe(expected_tok: str, auth_hdr: str, origin_hdr: str, folio_origin: str, allow_private: i64, scratch: Handle) -> Decision {
+  tether scratch as sp, sn {
+    if sn > 0u64 {
+      ptr_set8(sp, 0u64, sn, 0x55i64)
+    }
+    let _a: i64 = policy_check_bearer(expected_tok, auth_hdr)?
+    let _b: i64 = policy_check_origin(origin_hdr)?
+    let _c: i64 = policy_check_folio_origin(folio_origin, allow_private)?
+    if sn > 0u64 {
+      ptr_set8(sp, 0u64, sn, 0xAAi64)
+    }
+    let _r: i64 = PolicyAudit::record(1i64, 201i64)
+    return Decision::Allow
+  }
+  return Decision::Deny(DENY_ORIGIN_INVALID)
+}
+
+export fn policy_decision_code(d: Decision) -> i64 {
+  return match d {
+    Decision::Allow => 0i64,
+    Decision::Deny(code) => -code,
+    Decision::Prompt(code) => code,
+  }
+}
+
+// Element reference rewriting: top-level ("folio-1-e4" -> "abc:folio-1-e4")
+// and iframe ("f12e-folio-1-e9" -> "f12e_abc:folio-1-e9").
+export fn policy_format_client_ref(prefix: str, broker_ref: str) -> String {
+  let bn: u64 = r6_len(broker_ref)
+  let mut marker: u64 = 0u64
+  if bn > 3u64 {
+    tether broker_ref as p, n {
+      if ptr_get8(p, 0u64, n) == 102i64 {
+        let mut i: u64 = 1u64
+        while i + 1u64 < n {
+          let c: i64 = ptr_get8(p, i, n)
+          if c == 101i64 && ptr_get8(p, i + 1u64, n) == 45i64 {
+            marker = i
+            break
+          }
+          if c < 48i64 || c > 57i64 { break }
+          i = i + 1u64
+        }
+      }
+    }
+  }
+  if marker > 1u64 {
+    let head: String = pol_slice_copy(broker_ref, 0u64, marker)
+    let sep: str = "e_"
+    let tail: String = pol_slice_copy(broker_ref, marker + 2u64, bn)
+    let p1: String = r6_str_concat(head, sep)
+    let p2: String = r6_str_concat(p1, prefix)
+    let out: String = r6_str_concat(p2, tail)
+    r6_free(head)
+    r6_free(sep)
+    r6_free(tail)
+    r6_free(p1)
+    r6_free(p2)
+    return out
+  }
+  return r6_str_concat(prefix, broker_ref)
+}
+
+// Resolve client reference back to broker ref, returning Handle(0u64) if stale/mismatched.
+export fn policy_resolve_broker_ref(prefix: str, client_ref: str) -> String {
+  if u64(client_ref) == 0u64 || u64(prefix) == 0u64 { return Handle(0u64) }
+  let rn: u64 = r6_len(client_ref)
+  let pn: u64 = r6_len(prefix)
+  if rn == 0u64 { return Handle(0u64) }
+
+  let mut marker: u64 = 0u64
+  let mut all_blank: i64 = 1i64
+  tether client_ref as p, n {
+    let mut k: u64 = 0u64
+    while k < n {
+      if pol_is_ws(ptr_get8(p, k, n)) == 0i64 {
+        all_blank = 0i64
+        break
+      }
+      k = k + 1u64
+    }
+    if all_blank == 0i64 && n > 3u64 && ptr_get8(p, 0u64, n) == 102i64 {
+      let mut i: u64 = 1u64
+      while i + 1u64 < n {
+        let c: i64 = ptr_get8(p, i, n)
+        if c == 101i64 && ptr_get8(p, i + 1u64, n) == 95i64 {
+          marker = i
+          break
+        }
+        if c < 48i64 || c > 57i64 { break }
+        i = i + 1u64
+      }
+    }
+  }
+  if all_blank != 0i64 { return Handle(0u64) }
+
+  if marker > 1u64 {
+    let rest_start: u64 = marker + 2u64
+    if rn < rest_start + pn { return Handle(0u64) }
+    let mut match_ok: i64 = 1i64
+    tether client_ref as cp, cn {
+      tether prefix as pp, pnn {
+        let mut j: u64 = 0u64
+        while j < pnn {
+          if ptr_get8(cp, rest_start + j, cn) != ptr_get8(pp, j, pnn) {
+            match_ok = 0i64
+            break
+          }
+          j = j + 1u64
+        }
+      }
+    }
+    if match_ok == 0i64 { return Handle(0u64) }
+    let head: String = pol_slice_copy(client_ref, 0u64, marker)
+    let sep: str = "e-"
+    let tail: String = pol_slice_copy(client_ref, rest_start + pn, rn)
+    let p1: String = r6_str_concat(head, sep)
+    let out: String = r6_str_concat(p1, tail)
+    r6_free(head)
+    r6_free(sep)
+    r6_free(tail)
+    r6_free(p1)
+    return out
+  }
+
+  if rn < pn { return Handle(0u64) }
+  let mut pfx_ok: i64 = 1i64
+  tether client_ref as cp, cn {
+    tether prefix as pp, pnn {
+      let mut j: u64 = 0u64
+      while j < pnn {
+        if ptr_get8(cp, j, cn) != ptr_get8(pp, j, pnn) {
+          pfx_ok = 0i64
+          break
+        }
+        j = j + 1u64
+      }
+    }
+  }
+  if pfx_ok == 0i64 { return Handle(0u64) }
+  return pol_slice_copy(client_ref, pn, rn)
+}

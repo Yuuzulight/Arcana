@@ -1,0 +1,1023 @@
+// Arcana Runelle 2.0 (Stage-6c): Zero-Copy HTTP/1.1 Parser, Chunked Decoder, Base64, SHA-1 & RFC 6455 WS Framing
+module http_ws_s6
+
+extern fn r6_alloc(bytes: u64) -> Handle
+extern fn r6_realloc(h: Handle, bytes: u64) -> Handle
+extern fn r6_free(h: Handle) -> i64
+extern fn r6_len(h: Handle) -> u64
+extern fn r6_str_eq(a: str, b: str) -> i64
+extern fn r6_str_concat(a: str, b: str) -> String
+
+// 7-field sret ABI struct for zero-copy RFC 6455 WebSocket frame headers.
+export struct FrameHdr {
+  status: i64,
+  fin: i64,
+  opcode: i64,
+  masked: i64,
+  mask_key: u64,
+  payload_off: u64,
+  payload_len: u64,
+}
+
+// 8-field sret ABI struct for zero-copy HTTP/1.1 request headers.
+export struct HttpReqHdr {
+  status: i64,
+  method_off: u64,
+  method_len: u64,
+  path_off: u64,
+  path_len: u64,
+  body_off: u64,
+  body_len: u64,
+  flags: i64,
+}
+
+const WS_MAX_PAYLOAD: u64 = 16777216
+const HTTP_MAX_HEADER: u64 = 65536
+
+fn hw_to_lower(c: i64) -> i64 {
+  if c >= 65i64 && c <= 90i64 { return c + 32i64 }
+  return c
+}
+
+fn hw_is_ws(c: i64) -> i64 {
+  if c == 32i64 || c == 9i64 || c == 10i64 || c == 13i64 { return 1i64 }
+  return 0i64
+}
+
+fn hw_hex_digit(c: i64) -> i64 {
+  if c >= 48i64 && c <= 57i64 { return c - 48i64 }
+  if c >= 97i64 && c <= 102i64 { return c - 87i64 }
+  if c >= 65i64 && c <= 70i64 { return c - 55i64 }
+  return -1i64
+}
+
+fn hw_rotl32(x: u64, n: u64) -> u64 {
+  let xm: u64 = x & 0xFFFFFFFFu64
+  return ((xm << n) | (xm >> (32u64 - n))) & 0xFFFFFFFFu64
+}
+
+// Native 64-bit wrapping u32 SHA-1 block compression (zero 32-bit overflow hacks).
+fn hw_sha1_compress(src_p: u64, src_off: u64, src_n: u64, st_p: u64, st_n: u64, w_p: u64, w_n: u64) -> i64 {
+  let mut i: u64 = 0u64
+  while i < 16u64 {
+    let off: u64 = src_off + i * 4u64
+    let b0: u64 = u64(ptr_get8(src_p, off, src_n))
+    let b1: u64 = u64(ptr_get8(src_p, off + 1u64, src_n))
+    let b2: u64 = u64(ptr_get8(src_p, off + 2u64, src_n))
+    let b3: u64 = u64(ptr_get8(src_p, off + 3u64, src_n))
+    let word: u64 = (b0 << 24u64) | (b1 << 16u64) | (b2 << 8u64) | b3
+    ptr_set64(w_p, i, w_n, i64(word))
+    i = i + 1u64
+  }
+  while i < 80u64 {
+    let w3: u64 = u64(ptr_get64(w_p, i - 3u64, w_n))
+    let w8: u64 = u64(ptr_get64(w_p, i - 8u64, w_n))
+    let w14: u64 = u64(ptr_get64(w_p, i - 14u64, w_n))
+    let w16: u64 = u64(ptr_get64(w_p, i - 16u64, w_n))
+    let x: u64 = (w3 ^ w8 ^ w14 ^ w16) & 0xFFFFFFFFu64
+    ptr_set64(w_p, i, w_n, i64(hw_rotl32(x, 1u64)))
+    i = i + 1u64
+  }
+  let mut a: u64 = u64(ptr_get64(st_p, 0u64, st_n))
+  let mut b: u64 = u64(ptr_get64(st_p, 1u64, st_n))
+  let mut c: u64 = u64(ptr_get64(st_p, 2u64, st_n))
+  let mut d: u64 = u64(ptr_get64(st_p, 3u64, st_n))
+  let mut e: u64 = u64(ptr_get64(st_p, 4u64, st_n))
+  i = 0u64
+  while i < 80u64 {
+    let mut f: u64 = 0u64
+    let mut k: u64 = 0u64
+    if i < 20u64 {
+      f = ((b & c) | (((~b) & 0xFFFFFFFFu64) & d)) & 0xFFFFFFFFu64
+      k = 0x5A827999u64
+    } else if i < 40u64 {
+      f = (b ^ c ^ d) & 0xFFFFFFFFu64
+      k = 0x6ED9EBA1u64
+    } else if i < 60u64 {
+      f = ((b & c) | (b & d) | (c & d)) & 0xFFFFFFFFu64
+      k = 0x8F1BBCDCu64
+    } else {
+      f = (b ^ c ^ d) & 0xFFFFFFFFu64
+      k = 0xCA62C1D6u64
+    }
+    let wi: u64 = u64(ptr_get64(w_p, i, w_n))
+    let tmp: u64 = (hw_rotl32(a, 5u64) + f + e + k + wi) & 0xFFFFFFFFu64
+    e = d
+    d = c
+    c = hw_rotl32(b, 30u64)
+    b = a
+    a = tmp
+    i = i + 1u64
+  }
+  ptr_set64(st_p, 0u64, st_n, i64((u64(ptr_get64(st_p, 0u64, st_n)) + a) & 0xFFFFFFFFu64))
+  ptr_set64(st_p, 1u64, st_n, i64((u64(ptr_get64(st_p, 1u64, st_n)) + b) & 0xFFFFFFFFu64))
+  ptr_set64(st_p, 2u64, st_n, i64((u64(ptr_get64(st_p, 2u64, st_n)) + c) & 0xFFFFFFFFu64))
+  ptr_set64(st_p, 3u64, st_n, i64((u64(ptr_get64(st_p, 3u64, st_n)) + d) & 0xFFFFFFFFu64))
+  ptr_set64(st_p, 4u64, st_n, i64((u64(ptr_get64(st_p, 4u64, st_n)) + e) & 0xFFFFFFFFu64))
+  return 0i64
+}
+
+fn hw_sha1_bytes(input: str) -> Handle {
+  let n: u64 = r6_len(input)
+  let st: Handle = r6_alloc(40u64)
+  let w: Handle = r6_alloc(640u64)
+  let blk: Handle = r6_alloc(64u64)
+  let out: Handle = r6_alloc(20u64)
+  tether st as st_p, st_bn {
+    let st_n: u64 = st_bn / 8u64
+    ptr_set64(st_p, 0u64, st_n, 0x67452301i64)
+    ptr_set64(st_p, 1u64, st_n, 0xEFCDAB89i64)
+    ptr_set64(st_p, 2u64, st_n, 0x98BADCFEi64)
+    ptr_set64(st_p, 3u64, st_n, 0x10325476i64)
+    ptr_set64(st_p, 4u64, st_n, 0xC3D2E1F0i64)
+    tether w as w_p, w_bn {
+      let w_n: u64 = w_bn / 8u64
+      tether blk as blk_p, blk_n {
+        let full_blocks: u64 = n / 64u64
+        let rem: u64 = n % 64u64
+        tether input as in_p, in_n {
+          let mut bi: u64 = 0u64
+          while bi < full_blocks {
+            let _c: i64 = hw_sha1_compress(in_p, bi * 64u64, in_n, st_p, st_n, w_p, w_n)
+            bi = bi + 1u64
+          }
+          let mut r: u64 = 0u64
+          while r < rem {
+            ptr_set8(blk_p, r, blk_n, ptr_get8(in_p, full_blocks * 64u64 + r, in_n))
+            r = r + 1u64
+          }
+        }
+        ptr_set8(blk_p, rem, blk_n, 0x80i64)
+        if rem >= 56u64 {
+          let _c2: i64 = hw_sha1_compress(blk_p, 0u64, blk_n, st_p, st_n, w_p, w_n)
+          let mut z: u64 = 0u64
+          while z < 64u64 {
+            ptr_set8(blk_p, z, blk_n, 0i64)
+            z = z + 1u64
+          }
+        }
+        let bit_len: u64 = n * 8u64
+        ptr_set8(blk_p, 56u64, blk_n, i64((bit_len >> 56u64) & 255u64))
+        ptr_set8(blk_p, 57u64, blk_n, i64((bit_len >> 48u64) & 255u64))
+        ptr_set8(blk_p, 58u64, blk_n, i64((bit_len >> 40u64) & 255u64))
+        ptr_set8(blk_p, 59u64, blk_n, i64((bit_len >> 32u64) & 255u64))
+        ptr_set8(blk_p, 60u64, blk_n, i64((bit_len >> 24u64) & 255u64))
+        ptr_set8(blk_p, 61u64, blk_n, i64((bit_len >> 16u64) & 255u64))
+        ptr_set8(blk_p, 62u64, blk_n, i64((bit_len >> 8u64) & 255u64))
+        ptr_set8(blk_p, 63u64, blk_n, i64(bit_len & 255u64))
+        let _c3: i64 = hw_sha1_compress(blk_p, 0u64, blk_n, st_p, st_n, w_p, w_n)
+      }
+    }
+    tether out as op, on {
+      let mut j: u64 = 0u64
+      while j < 5u64 {
+        let word: u64 = u64(ptr_get64(st_p, j, st_n))
+        ptr_set8(op, j * 4u64, on, i64((word >> 24u64) & 255u64))
+        ptr_set8(op, j * 4u64 + 1u64, on, i64((word >> 16u64) & 255u64))
+        ptr_set8(op, j * 4u64 + 2u64, on, i64((word >> 8u64) & 255u64))
+        ptr_set8(op, j * 4u64 + 3u64, on, i64(word & 255u64))
+        j = j + 1u64
+      }
+    }
+  }
+  r6_free(blk)
+  r6_free(w)
+  r6_free(st)
+  return out
+}
+
+fn hw_b64_ch(v: u64) -> i64 {
+  if v < 26u64 { return i64(65u64 + v) }
+  if v < 52u64 { return i64(97u64 + (v - 26u64)) }
+  if v < 62u64 { return i64(48u64 + (v - 52u64)) }
+  if v == 62u64 { return 43i64 }
+  return 47i64
+}
+
+fn hw_b64_val(c: i64) -> i64 {
+  if c >= 65i64 && c <= 90i64 { return c - 65i64 }
+  if c >= 97i64 && c <= 122i64 { return c - 71i64 }
+  if c >= 48i64 && c <= 57i64 { return c + 4i64 }
+  if c == 43i64 { return 62i64 }
+  if c == 47i64 { return 63i64 }
+  return -1i64
+}
+
+export fn b64_encode(data: Handle) -> String {
+  let n: u64 = r6_len(data)
+  let out_len: u64 = ((n + 2u64) / 3u64) * 4u64
+  let out: Handle = r6_alloc(out_len)
+  if n == 0u64 { return out }
+  tether data as sp, sn {
+    tether out as dp, dn {
+      let mut i: u64 = 0u64
+      let mut o: u64 = 0u64
+      while i + 3u64 <= sn {
+        let b0: u64 = u64(ptr_get8(sp, i, sn))
+        let b1: u64 = u64(ptr_get8(sp, i + 1u64, sn))
+        let b2: u64 = u64(ptr_get8(sp, i + 2u64, sn))
+        let v: u64 = (b0 << 16u64) | (b1 << 8u64) | b2
+        ptr_set8(dp, o, dn, hw_b64_ch((v >> 18u64) & 63u64))
+        ptr_set8(dp, o + 1u64, dn, hw_b64_ch((v >> 12u64) & 63u64))
+        ptr_set8(dp, o + 2u64, dn, hw_b64_ch((v >> 6u64) & 63u64))
+        ptr_set8(dp, o + 3u64, dn, hw_b64_ch(v & 63u64))
+        i = i + 3u64
+        o = o + 4u64
+      }
+      let rem: u64 = sn - i
+      if rem == 1u64 {
+        let b0: u64 = u64(ptr_get8(sp, i, sn))
+        ptr_set8(dp, o, dn, hw_b64_ch((b0 >> 2u64) & 63u64))
+        ptr_set8(dp, o + 1u64, dn, hw_b64_ch((b0 & 3u64) << 4u64))
+        ptr_set8(dp, o + 2u64, dn, 61i64)
+        ptr_set8(dp, o + 3u64, dn, 61i64)
+      } else if rem == 2u64 {
+        let b0: u64 = u64(ptr_get8(sp, i, sn))
+        let b1: u64 = u64(ptr_get8(sp, i + 1u64, sn))
+        let v: u64 = (b0 << 8u64) | b1
+        ptr_set8(dp, o, dn, hw_b64_ch((v >> 10u64) & 63u64))
+        ptr_set8(dp, o + 1u64, dn, hw_b64_ch((v >> 4u64) & 63u64))
+        ptr_set8(dp, o + 2u64, dn, hw_b64_ch((v & 15u64) << 2u64))
+        ptr_set8(dp, o + 3u64, dn, 61i64)
+      }
+    }
+  }
+  return out
+}
+
+// Strict RFC 4648 Base64 decode (ignoring ASCII whitespace). Returns Handle(0u64) on invalid input.
+export fn b64_decode(s: str) -> Handle {
+  if u64(s) == 0u64 { return Handle(0u64) }
+  let n: u64 = r6_len(s)
+  if n == 0u64 { return r6_alloc(0u64) }
+  let clean: Handle = r6_alloc(n)
+  let mut cl: u64 = 0u64
+  tether s as sp, sn {
+    tether clean as cp, cn {
+      let mut i: u64 = 0u64
+      while i < sn {
+        let c: i64 = ptr_get8(sp, i, sn)
+        if hw_is_ws(c) == 0i64 {
+          ptr_set8(cp, cl, cn, c)
+          cl = cl + 1u64
+        }
+        i = i + 1u64
+      }
+    }
+  }
+  if cl == 0u64 {
+    r6_free(clean)
+    return r6_alloc(0u64)
+  }
+  if (cl & 3u64) != 0u64 {
+    r6_free(clean)
+    return Handle(0u64)
+  }
+  let mut pad: u64 = 0u64
+  tether clean as cp, cn {
+    if ptr_get8(cp, cl - 1u64, cn) == 61i64 { pad = pad + 1u64 }
+    if ptr_get8(cp, cl - 2u64, cn) == 61i64 { pad = pad + 1u64 }
+  }
+  let out_len: u64 = (cl / 4u64) * 3u64 - pad
+  let out: Handle = r6_alloc(out_len)
+  let mut bad: i64 = 0i64
+  tether clean as cp, cn {
+    tether out as dp, dn {
+      let mut i: u64 = 0u64
+      let mut o: u64 = 0u64
+      while i < cl {
+        let c0: i64 = ptr_get8(cp, i, cn)
+        let c1: i64 = ptr_get8(cp, i + 1u64, cn)
+        let c2: i64 = ptr_get8(cp, i + 2u64, cn)
+        let c3: i64 = ptr_get8(cp, i + 3u64, cn)
+        let v0: i64 = hw_b64_val(c0)
+        let v1: i64 = hw_b64_val(c1)
+        if v0 < 0i64 || v1 < 0i64 { bad = 1i64 break }
+        let last_blk: i64 = if i + 4u64 == cl { 1i64 } else { 0i64 }
+        if c2 == 61i64 {
+          if last_blk == 0i64 || c3 != 61i64 { bad = 1i64 break }
+          ptr_set8(dp, o, dn, i64(((u64(v0) << 2u64) | (u64(v1) >> 4u64)) & 255u64))
+          o = o + 1u64
+        } else if c3 == 61i64 {
+          if last_blk == 0i64 { bad = 1i64 break }
+          let v2: i64 = hw_b64_val(c2)
+          if v2 < 0i64 { bad = 1i64 break }
+          ptr_set8(dp, o, dn, i64(((u64(v0) << 2u64) | (u64(v1) >> 4u64)) & 255u64))
+          ptr_set8(dp, o + 1u64, dn, i64(((u64(v1) << 4u64) | (u64(v2) >> 2u64)) & 255u64))
+          o = o + 2u64
+        } else {
+          let v2: i64 = hw_b64_val(c2)
+          let v3: i64 = hw_b64_val(c3)
+          if v2 < 0i64 || v3 < 0i64 { bad = 1i64 break }
+          ptr_set8(dp, o, dn, i64(((u64(v0) << 2u64) | (u64(v1) >> 4u64)) & 255u64))
+          ptr_set8(dp, o + 1u64, dn, i64(((u64(v1) << 4u64) | (u64(v2) >> 2u64)) & 255u64))
+          ptr_set8(dp, o + 2u64, dn, i64(((u64(v2) << 6u64) | u64(v3)) & 255u64))
+          o = o + 3u64
+        }
+        i = i + 4u64
+      }
+    }
+  }
+  r6_free(clean)
+  if bad != 0i64 {
+    r6_free(out)
+    return Handle(0u64)
+  }
+  return out
+}
+
+// Compute RFC 6455 Sec-WebSocket-Accept = base64(sha1(key + GUID)).
+export fn ws_server_accept(key: str) -> String {
+  let guid: str = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+  let combined: String = r6_str_concat(key, guid)
+  r6_free(guid)
+  let digest: Handle = hw_sha1_bytes(combined)
+  r6_free(combined)
+  let acc: String = b64_encode(digest)
+  r6_free(digest)
+  return acc
+}
+
+export fn is_png_magic(data: Handle) -> i64 {
+  if u64(data) == 0u64 { return 0i64 }
+  if r6_len(data) < 8u64 { return 0i64 }
+  let mut ok: i64 = 0i64
+  tether data as p, n {
+    if ptr_get8(p, 0u64, n) == 137i64 && ptr_get8(p, 1u64, n) == 80i64 && ptr_get8(p, 2u64, n) == 78i64 && ptr_get8(p, 3u64, n) == 71i64 && ptr_get8(p, 4u64, n) == 13i64 && ptr_get8(p, 5u64, n) == 10i64 && ptr_get8(p, 6u64, n) == 26i64 && ptr_get8(p, 7u64, n) == 10i64 {
+      ok = 1i64
+    }
+  }
+  return ok
+}
+
+// Zero-copy RFC 6455 WebSocket frame header parser returning 7-field FrameHdr (sret ABI).
+export fn ws_parse_frame_hdr(wire: Handle) -> FrameHdr {
+  if u64(wire) == 0u64 {
+    return FrameHdr { status: -1i64, fin: 0i64, opcode: 0i64, masked: 0i64, mask_key: 0u64, payload_off: 0u64, payload_len: 0u64 }
+  }
+  let mut status: i64 = 0i64
+  let mut fin: i64 = 0i64
+  let mut opcode: i64 = 0i64
+  let mut masked: i64 = 0i64
+  let mut mask_key: u64 = 0u64
+  let mut payload_off: u64 = 0u64
+  let mut payload_len: u64 = 0u64
+  tether wire as p, avail {
+    if avail >= 2u64 {
+      let b0: u64 = u64(ptr_get8(p, 0u64, avail))
+      let b1: u64 = u64(ptr_get8(p, 1u64, avail))
+      // Reject non-zero RSV1..RSV3 bits (0x70)
+      if (b0 & 0x70u64) != 0u64 {
+        status = -1i64
+      } else {
+        fin = i64((b0 >> 7u64) & 1u64)
+        opcode = i64(b0 & 15u64)
+        masked = i64((b1 >> 7u64) & 1u64)
+        let len7: u64 = b1 & 127u64
+        let mut pos: u64 = 2u64
+        let mut plen: u64 = len7
+        let mut hdr_ok: i64 = 1i64
+        if len7 == 126u64 {
+          if avail < 4u64 {
+            hdr_ok = 0i64
+          } else {
+            plen = (u64(ptr_get8(p, 2u64, avail)) << 8u64) | u64(ptr_get8(p, 3u64, avail))
+            pos = 4u64
+          }
+        } else if len7 == 127u64 {
+          if avail < 10u64 {
+            hdr_ok = 0i64
+          } else {
+            let u0: u64 = u64(ptr_get8(p, 2u64, avail))
+            if (u0 & 0x80u64) != 0u64 {
+              status = -1i64
+              hdr_ok = 0i64
+            } else {
+              plen = (u0 << 56u64) | (u64(ptr_get8(p, 3u64, avail)) << 48u64) | (u64(ptr_get8(p, 4u64, avail)) << 40u64) | (u64(ptr_get8(p, 5u64, avail)) << 32u64) | (u64(ptr_get8(p, 6u64, avail)) << 24u64) | (u64(ptr_get8(p, 7u64, avail)) << 16u64) | (u64(ptr_get8(p, 8u64, avail)) << 8u64) | u64(ptr_get8(p, 9u64, avail))
+              pos = 10u64
+            }
+          }
+        }
+        if hdr_ok != 0i64 {
+          if plen > WS_MAX_PAYLOAD {
+            status = -1i64
+          } else {
+            let mask_len: u64 = if masked != 0i64 { 4u64 } else { 0u64 }
+            if avail >= pos + mask_len + plen {
+              if masked != 0i64 {
+                mask_key = (u64(ptr_get8(p, pos, avail)) << 24u64) | (u64(ptr_get8(p, pos + 1u64, avail)) << 16u64) | (u64(ptr_get8(p, pos + 2u64, avail)) << 8u64) | u64(ptr_get8(p, pos + 3u64, avail))
+              }
+              payload_off = pos + mask_len
+              payload_len = plen
+              status = 1i64
+            }
+          }
+        }
+      }
+    }
+  }
+  return FrameHdr {
+    status: status,
+    fin: fin,
+    opcode: opcode,
+    masked: masked,
+    mask_key: mask_key,
+    payload_off: payload_off,
+    payload_len: payload_len,
+  }
+}
+
+// Extract and optionally unmask WebSocket payload from wire buffer using FrameHdr metadata.
+export fn ws_extract_payload(wire: Handle, payload_off: u64, payload_len: u64, masked: i64, mask_key: u64) -> String {
+  let out: Handle = r6_alloc(payload_len)
+  if payload_len == 0u64 { return out }
+  let m0: u64 = (mask_key >> 24u64) & 255u64
+  let m1: u64 = (mask_key >> 16u64) & 255u64
+  let m2: u64 = (mask_key >> 8u64) & 255u64
+  let m3: u64 = mask_key & 255u64
+  tether wire as sp, sn {
+    tether out as dp, dn {
+      let mut i: u64 = 0u64
+      while i < payload_len {
+        let mut b: u64 = u64(ptr_get8(sp, payload_off + i, sn))
+        if masked != 0i64 {
+          let rem: u64 = i & 3u64
+          let mb: u64 = if rem == 0u64 { m0 } else if rem == 1u64 { m1 } else if rem == 2u64 { m2 } else { m3 }
+          b = b ^ mb
+        }
+        ptr_set8(dp, i, dn, i64(b))
+        i = i + 1u64
+      }
+    }
+  }
+  return out
+}
+
+// Encode unmasked RFC 6455 server-to-client WebSocket frame.
+export fn ws_encode_server_frame(opcode: i64, payload: str) -> Handle {
+  let plen: u64 = if u64(payload) != 0u64 { r6_len(payload) } else { 0u64 }
+  let hdr_len: u64 = if plen < 126u64 { 2u64 } else if plen <= 65535u64 { 4u64 } else { 10u64 }
+  let out: Handle = r6_alloc(hdr_len + plen)
+  tether out as dp, dn {
+    ptr_set8(dp, 0u64, dn, i64(0x80u64 | (u64(opcode) & 15u64)))
+    if plen < 126u64 {
+      ptr_set8(dp, 1u64, dn, i64(plen))
+    } else if plen <= 65535u64 {
+      ptr_set8(dp, 1u64, dn, 126i64)
+      ptr_set8(dp, 2u64, dn, i64((plen >> 8u64) & 255u64))
+      ptr_set8(dp, 3u64, dn, i64(plen & 255u64))
+    } else {
+      ptr_set8(dp, 1u64, dn, 127i64)
+      ptr_set8(dp, 2u64, dn, i64((plen >> 56u64) & 255u64))
+      ptr_set8(dp, 3u64, dn, i64((plen >> 48u64) & 255u64))
+      ptr_set8(dp, 4u64, dn, i64((plen >> 40u64) & 255u64))
+      ptr_set8(dp, 5u64, dn, i64((plen >> 32u64) & 255u64))
+      ptr_set8(dp, 6u64, dn, i64((plen >> 24u64) & 255u64))
+      ptr_set8(dp, 7u64, dn, i64((plen >> 16u64) & 255u64))
+      ptr_set8(dp, 8u64, dn, i64((plen >> 8u64) & 255u64))
+      ptr_set8(dp, 9u64, dn, i64(plen & 255u64))
+    }
+    if plen > 0u64 {
+      tether payload as sp, sn {
+        let mut i: u64 = 0u64
+        while i < plen {
+          ptr_set8(dp, hdr_len + i, dn, ptr_get8(sp, i, sn))
+          i = i + 1u64
+        }
+      }
+    }
+  }
+  return out
+}
+
+// Encode masked RFC 6455 client-to-server WebSocket frame (for round-trip unmask testing).
+export fn ws_encode_client_masked_frame(opcode: i64, mask_key: u64, payload: str) -> Handle {
+  let plen: u64 = if u64(payload) != 0u64 { r6_len(payload) } else { 0u64 }
+  let base_hdr: u64 = if plen < 126u64 { 2u64 } else if plen <= 65535u64 { 4u64 } else { 10u64 }
+  let out: Handle = r6_alloc(base_hdr + 4u64 + plen)
+  let m0: u64 = (mask_key >> 24u64) & 255u64
+  let m1: u64 = (mask_key >> 16u64) & 255u64
+  let m2: u64 = (mask_key >> 8u64) & 255u64
+  let m3: u64 = mask_key & 255u64
+  tether out as dp, dn {
+    ptr_set8(dp, 0u64, dn, i64(0x80u64 | (u64(opcode) & 15u64)))
+    if plen < 126u64 {
+      ptr_set8(dp, 1u64, dn, i64(0x80u64 | plen))
+    } else if plen <= 65535u64 {
+      ptr_set8(dp, 1u64, dn, i64(0x80u64 | 126u64))
+      ptr_set8(dp, 2u64, dn, i64((plen >> 8u64) & 255u64))
+      ptr_set8(dp, 3u64, dn, i64(plen & 255u64))
+    } else {
+      ptr_set8(dp, 1u64, dn, i64(0x80u64 | 127u64))
+      ptr_set8(dp, 2u64, dn, i64((plen >> 56u64) & 255u64))
+      ptr_set8(dp, 3u64, dn, i64((plen >> 48u64) & 255u64))
+      ptr_set8(dp, 4u64, dn, i64((plen >> 40u64) & 255u64))
+      ptr_set8(dp, 5u64, dn, i64((plen >> 32u64) & 255u64))
+      ptr_set8(dp, 6u64, dn, i64((plen >> 24u64) & 255u64))
+      ptr_set8(dp, 7u64, dn, i64((plen >> 16u64) & 255u64))
+      ptr_set8(dp, 8u64, dn, i64((plen >> 8u64) & 255u64))
+      ptr_set8(dp, 9u64, dn, i64(plen & 255u64))
+    }
+    ptr_set8(dp, base_hdr, dn, i64(m0))
+    ptr_set8(dp, base_hdr + 1u64, dn, i64(m1))
+    ptr_set8(dp, base_hdr + 2u64, dn, i64(m2))
+    ptr_set8(dp, base_hdr + 3u64, dn, i64(m3))
+    if plen > 0u64 {
+      tether payload as sp, sn {
+        let mut i: u64 = 0u64
+        while i < plen {
+          let rem: u64 = i & 3u64
+          let mb: u64 = if rem == 0u64 { m0 } else if rem == 1u64 { m1 } else if rem == 2u64 { m2 } else { m3 }
+          let b: u64 = u64(ptr_get8(sp, i, sn)) ^ mb
+          ptr_set8(dp, base_hdr + 4u64 + i, dn, i64(b))
+          i = i + 1u64
+        }
+      }
+    }
+  }
+  return out
+}
+
+// Build RFC 6455 HTTP/1.1 101 Switching Protocols response using first-class strings.
+export fn http_build_ws_upgrade_resp(accept: str) -> String {
+  let s0: str = "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: "
+  let s1: str = "\r\n\r\n"
+  let p1: String = r6_str_concat(s0, accept)
+  let out: String = r6_str_concat(p1, s1)
+  r6_free(s0)
+  r6_free(s1)
+  r6_free(p1)
+  return out
+}
+
+fn hw_find_crlf2(p: u64, n: u64) -> i64 {
+  let mut i: u64 = 0u64
+  while i + 3u64 < n {
+    if ptr_get8(p, i, n) == 13i64 && ptr_get8(p, i + 1u64, n) == 10i64 && ptr_get8(p, i + 2u64, n) == 13i64 && ptr_get8(p, i + 3u64, n) == 10i64 {
+      return i64(i)
+    }
+    i = i + 1u64
+  }
+  return -1i64
+}
+
+fn hw_slice_eq_ci_lit(p: u64, st: u64, en: u64, n: u64, lit_p: u64, lit_n: u64) -> i64 {
+  if en < st || (en - st) != lit_n { return 0i64 }
+  let mut i: u64 = 0u64
+  while i < lit_n {
+    if hw_to_lower(ptr_get8(p, st + i, n)) != ptr_get8(lit_p, i, lit_n) {
+      return 0i64
+    }
+    i = i + 1u64
+  }
+  return 1i64
+}
+
+fn hw_slice_contains_ci_lit(p: u64, st: u64, en: u64, n: u64, lit_p: u64, lit_n: u64) -> i64 {
+  if lit_n == 0u64 { return 1i64 }
+  if en < st || (en - st) < lit_n { return 0i64 }
+  let mut pos: u64 = st
+  while pos + lit_n <= en {
+    if hw_slice_eq_ci_lit(p, pos, pos + lit_n, n, lit_p, lit_n) != 0i64 {
+      return 1i64
+    }
+    pos = pos + 1u64
+  }
+  return 0i64
+}
+
+fn hw_parse_u64_strict(p: u64, st: u64, en: u64, n: u64) -> i64 {
+  if st >= en { return -1i64 }
+  let mut acc: i64 = 0i64
+  let mut i: u64 = st
+  while i < en {
+    let c: i64 = ptr_get8(p, i, n)
+    if c < 48i64 || c > 57i64 { return -1i64 }
+    let d: i64 = c - 48i64
+    if acc > 922337203685477580i64 || (acc == 922337203685477580i64 && d > 7i64) { return -1i64 }
+    acc = acc * 10i64 + d
+    i = i + 1u64
+  }
+  return acc
+}
+
+// Zero-copy HTTP/1.1 request parser returning 8-field HttpReqHdr (sret ABI).
+export fn http_parse_req_hdr(raw: str, max_body: u64) -> HttpReqHdr {
+  if u64(raw) == 0u64 {
+    return HttpReqHdr { status: -1i64, method_off: 0u64, method_len: 0u64, path_off: 0u64, path_len: 0u64, body_off: 0u64, body_len: 0u64, flags: 0i64 }
+  }
+  let lit_cl: str = "content-length"
+  let lit_te: str = "transfer-encoding"
+  let lit_ch: str = "chunked"
+  let lit_up: str = "upgrade"
+  let lit_ws: str = "websocket"
+
+  let mut status: i64 = 0i64
+  let mut method_off: u64 = 0u64
+  let mut method_len: u64 = 0u64
+  let mut path_off: u64 = 0u64
+  let mut path_len: u64 = 0u64
+  let mut body_off: u64 = 0u64
+  let mut body_len: u64 = 0u64
+  let mut flags: i64 = 0i64
+
+  tether raw as p, total {
+    let hdr_end_i: i64 = hw_find_crlf2(p, total)
+    if hdr_end_i < 0i64 {
+      status = if total > HTTP_MAX_HEADER { -1i64 } else { 0i64 }
+    } else if u64(hdr_end_i) > HTTP_MAX_HEADER {
+      status = -1i64
+    } else {
+      let hdr_end: u64 = u64(hdr_end_i)
+      let body_start: u64 = hdr_end + 4u64
+      let mut line_end: u64 = 0u64
+      while line_end < hdr_end {
+        if ptr_get8(p, line_end, total) == 13i64 && line_end + 1u64 < hdr_end && ptr_get8(p, line_end + 1u64, total) == 10i64 {
+          break
+        }
+        line_end = line_end + 1u64
+      }
+      let mut sp1: u64 = line_end
+      let mut k: u64 = 0u64
+      while k < line_end {
+        if ptr_get8(p, k, total) == 32i64 { sp1 = k break }
+        k = k + 1u64
+      }
+      let mut sp2: u64 = line_end
+      if sp1 > 0u64 && sp1 + 1u64 < line_end {
+        k = sp1 + 1u64
+        while k < line_end {
+          if ptr_get8(p, k, total) == 32i64 { sp2 = k break }
+          k = k + 1u64
+        }
+      }
+      if sp1 == 0u64 || sp1 >= line_end || sp2 <= sp1 + 1u64 || sp2 >= line_end {
+        status = -1i64
+      } else {
+        method_off = 0u64
+        method_len = sp1
+        let target_st: u64 = sp1 + 1u64
+        let target_en: u64 = sp2
+        let mut qpos: u64 = target_en
+        k = target_st
+        while k < target_en {
+          if ptr_get8(p, k, total) == 63i64 { qpos = k break }
+          k = k + 1u64
+        }
+        let mut pe: u64 = qpos
+        while pe > target_st && ptr_get8(p, pe - 1u64, total) == 47i64 {
+          pe = pe - 1u64
+        }
+        path_off = target_st
+        path_len = pe - target_st
+
+        let mut content_len: i64 = -1i64
+        let mut is_chunked: i64 = 0i64
+        let mut is_ws: i64 = 0i64
+        let mut bad: i64 = 0i64
+        tether lit_cl as cl_p, cl_n {
+          tether lit_te as te_p, te_n {
+            tether lit_ch as ch_p, ch_n {
+              tether lit_up as up_p, up_n {
+                tether lit_ws as ws_p, ws_n {
+                  let mut pos: u64 = line_end + 2u64
+                  while pos < hdr_end {
+                    let mut le: u64 = pos
+                    while le < hdr_end {
+                      if ptr_get8(p, le, total) == 13i64 && le + 1u64 <= hdr_end && ptr_get8(p, le + 1u64, total) == 10i64 {
+                        break
+                      }
+                      le = le + 1u64
+                    }
+                    if le > pos {
+                      let mut colon: u64 = le
+                      let mut j: u64 = pos
+                      while j < le {
+                        if ptr_get8(p, j, total) == 58i64 { colon = j break }
+                        j = j + 1u64
+                      }
+                      if colon <= pos || colon >= le {
+                        bad = 1i64
+                        break
+                      }
+                      let mut ns: u64 = pos
+                      let mut ne: u64 = colon
+                      while ns < ne && hw_is_ws(ptr_get8(p, ns, total)) != 0i64 { ns = ns + 1u64 }
+                      while ne > ns && hw_is_ws(ptr_get8(p, ne - 1u64, total)) != 0i64 { ne = ne - 1u64 }
+                      let mut vs: u64 = colon + 1u64
+                      let mut ve: u64 = le
+                      while vs < ve && hw_is_ws(ptr_get8(p, vs, total)) != 0i64 { vs = vs + 1u64 }
+                      while ve > vs && hw_is_ws(ptr_get8(p, ve - 1u64, total)) != 0i64 { ve = ve - 1u64 }
+
+                      if hw_slice_eq_ci_lit(p, ns, ne, total, cl_p, cl_n) != 0i64 {
+                        let cl: i64 = hw_parse_u64_strict(p, vs, ve, total)
+                        if cl < 0i64 { bad = 1i64 break }
+                        content_len = cl
+                      } else if hw_slice_eq_ci_lit(p, ns, ne, total, te_p, te_n) != 0i64 {
+                        if hw_slice_contains_ci_lit(p, vs, ve, total, ch_p, ch_n) != 0i64 {
+                          is_chunked = 1i64
+                        }
+                      } else if hw_slice_eq_ci_lit(p, ns, ne, total, up_p, up_n) != 0i64 {
+                        if hw_slice_eq_ci_lit(p, vs, ve, total, ws_p, ws_n) != 0i64 {
+                          is_ws = 1i64
+                        }
+                      }
+                    }
+                    pos = le + 2u64
+                  }
+                }
+              }
+            }
+          }
+        }
+        if bad != 0i64 {
+          status = -1i64
+        } else {
+          flags = is_chunked | (is_ws << 1u64)
+          body_off = body_start
+          if is_chunked != 0i64 {
+            body_len = total - body_start
+            status = 1i64
+          } else if content_len >= 0i64 {
+            if u64(content_len) > max_body {
+              status = -2i64
+            } else if total - body_start < u64(content_len) {
+              status = 0i64
+            } else {
+              body_len = u64(content_len)
+              status = 1i64
+            }
+          } else {
+            body_len = 0u64
+            status = 1i64
+          }
+        }
+      }
+    }
+  }
+
+  r6_free(lit_cl)
+  r6_free(lit_te)
+  r6_free(lit_ch)
+  r6_free(lit_up)
+  r6_free(lit_ws)
+
+  return HttpReqHdr {
+    status: status,
+    method_off: method_off,
+    method_len: method_len,
+    path_off: path_off,
+    path_len: path_len,
+    body_off: body_off,
+    body_len: body_len,
+    flags: flags,
+  }
+}
+
+// Case-insensitive HTTP/1.1 header lookup returning owned trimmed value String or Handle(0u64).
+export fn http_get_header(raw: str, name: str) -> String {
+  if u64(raw) == 0u64 || u64(name) == 0u64 { return Handle(0u64) }
+  let mut found: i64 = 0i64
+  let mut val_st: u64 = 0u64
+  let mut val_en: u64 = 0u64
+  tether raw as p, total {
+    let hdr_end_i: i64 = hw_find_crlf2(p, total)
+    if hdr_end_i > 0i64 {
+      let hdr_end: u64 = u64(hdr_end_i)
+      let mut line_end: u64 = 0u64
+      while line_end < hdr_end {
+        if ptr_get8(p, line_end, total) == 13i64 && line_end + 1u64 < hdr_end && ptr_get8(p, line_end + 1u64, total) == 10i64 {
+          break
+        }
+        line_end = line_end + 1u64
+      }
+      tether name as np, nn {
+        let mut pos: u64 = line_end + 2u64
+        while pos < hdr_end {
+          let mut le: u64 = pos
+          while le < hdr_end {
+            if ptr_get8(p, le, total) == 13i64 && le + 1u64 <= hdr_end && ptr_get8(p, le + 1u64, total) == 10i64 {
+              break
+            }
+            le = le + 1u64
+          }
+          if le > pos {
+            let mut colon: u64 = le
+            let mut j: u64 = pos
+            while j < le {
+              if ptr_get8(p, j, total) == 58i64 { colon = j break }
+              j = j + 1u64
+            }
+            if colon > pos && colon < le {
+              let mut ns: u64 = pos
+              let mut ne: u64 = colon
+              while ns < ne && hw_is_ws(ptr_get8(p, ns, total)) != 0i64 { ns = ns + 1u64 }
+              while ne > ns && hw_is_ws(ptr_get8(p, ne - 1u64, total)) != 0i64 { ne = ne - 1u64 }
+              if (ne - ns) == nn {
+                let mut eq: i64 = 1i64
+                let mut ci: u64 = 0u64
+                while ci < nn {
+                  if hw_to_lower(ptr_get8(p, ns + ci, total)) != hw_to_lower(ptr_get8(np, ci, nn)) {
+                    eq = 0i64
+                    break
+                  }
+                  ci = ci + 1u64
+                }
+                if eq != 0i64 {
+                  let mut vs: u64 = colon + 1u64
+                  let mut ve: u64 = le
+                  while vs < ve && hw_is_ws(ptr_get8(p, vs, total)) != 0i64 { vs = vs + 1u64 }
+                  while ve > vs && hw_is_ws(ptr_get8(p, ve - 1u64, total)) != 0i64 { ve = ve - 1u64 }
+                  found = 1i64
+                  val_st = vs
+                  val_en = ve
+                  break
+                }
+              }
+            }
+          }
+          pos = le + 2u64
+        }
+      }
+    }
+  }
+  if found == 0i64 { return Handle(0u64) }
+  let vlen: u64 = val_en - val_st
+  let out: Handle = r6_alloc(vlen)
+  if vlen > 0u64 {
+    tether raw as sp, sn {
+      tether out as dp, dn {
+        let mut i: u64 = 0u64
+        while i < vlen {
+          ptr_set8(dp, i, dn, ptr_get8(sp, val_st + i, sn))
+          i = i + 1u64
+        }
+      }
+    }
+  }
+  return out
+}
+
+// Decode HTTP/1.1 Transfer-Encoding: chunked body starting at body_off.
+// Returns owned decoded String, or Handle(0u64) on bad syntax/incomplete/exceeds max_body.
+export fn http_decode_chunked(raw: str, body_off: u64, max_body: u64) -> String {
+  if u64(raw) == 0u64 { return Handle(0u64) }
+  let total: u64 = r6_len(raw)
+  if body_off > total { return Handle(0u64) }
+  let avail: u64 = total - body_off
+  let alloc_cap: u64 = if avail < max_body { avail } else { max_body }
+  let out: Handle = r6_alloc(if alloc_cap > 0u64 { alloc_cap } else { 1u64 })
+  let mut w: u64 = 0u64
+  let mut ok: i64 = 0i64
+  tether raw as p, n {
+    tether out as dp, dn {
+      let mut pos: u64 = body_off
+      while true {
+        let mut crlf: i64 = -1i64
+        let mut k: u64 = pos
+        while k + 1u64 < n {
+          if ptr_get8(p, k, n) == 13i64 && ptr_get8(p, k + 1u64, n) == 10i64 {
+            crlf = i64(k)
+            break
+          }
+          k = k + 1u64
+        }
+        if crlf < 0i64 { break }
+        let crlf_u: u64 = u64(crlf)
+        let mut sz: u64 = 0u64
+        let mut s: u64 = pos
+        let mut saw_digit: i64 = 0i64
+        let mut bad_hex: i64 = 0i64
+        while s < crlf_u {
+          let c: i64 = ptr_get8(p, s, n)
+          if c == 59i64 || c == 32i64 || c == 9i64 { break }
+          let d: i64 = hw_hex_digit(c)
+          if d < 0i64 { bad_hex = 1i64 break }
+          if sz > 134217727u64 { bad_hex = 1i64 break }
+          sz = (sz << 4u64) | u64(d)
+          saw_digit = 1i64
+          s = s + 1u64
+        }
+        if bad_hex != 0i64 || saw_digit == 0i64 { break }
+        pos = crlf_u + 2u64
+        if sz == 0u64 {
+          if pos + 2u64 <= n && ptr_get8(p, pos, n) == 13i64 && ptr_get8(p, pos + 1u64, n) == 10i64 {
+            ok = 1i64
+          } else {
+            let mut t: u64 = pos
+            while t + 3u64 < n {
+              if ptr_get8(p, t, n) == 13i64 && ptr_get8(p, t + 1u64, n) == 10i64 && ptr_get8(p, t + 2u64, n) == 13i64 && ptr_get8(p, t + 3u64, n) == 10i64 {
+                ok = 1i64
+                break
+              }
+              t = t + 1u64
+            }
+          }
+          break
+        }
+        if w + sz > max_body { break }
+        if pos + sz + 2u64 > n { break }
+        if ptr_get8(p, pos + sz, n) != 13i64 || ptr_get8(p, pos + sz + 1u64, n) != 10i64 { break }
+        let mut ci: u64 = 0u64
+        while ci < sz {
+          ptr_set8(dp, w + ci, dn, ptr_get8(p, pos + ci, n))
+          ci = ci + 1u64
+        }
+        w = w + sz
+        pos = pos + sz + 2u64
+      }
+    }
+  }
+  if ok == 0i64 {
+    r6_free(out)
+    return Handle(0u64)
+  }
+  return r6_realloc(out, w)
+}
+
+fn hw_url_decode_slice(src: str, st: u64, en: u64) -> String {
+  let max_len: u64 = if en > st { en - st } else { 0u64 }
+  let out: Handle = r6_alloc(if max_len > 0u64 { max_len } else { 1u64 })
+  let mut w: u64 = 0u64
+  if max_len > 0u64 {
+    tether src as sp, sn {
+      tether out as dp, dn {
+        let mut i: u64 = st
+        while i < en {
+          let c: i64 = ptr_get8(sp, i, sn)
+          if c == 43i64 {
+            ptr_set8(dp, w, dn, 32i64)
+            w = w + 1u64
+            i = i + 1u64
+          } else if c == 37i64 && i + 2u64 < en {
+            let h0: i64 = hw_hex_digit(ptr_get8(sp, i + 1u64, sn))
+            let h1: i64 = hw_hex_digit(ptr_get8(sp, i + 2u64, sn))
+            if h0 >= 0i64 && h1 >= 0i64 {
+              ptr_set8(dp, w, dn, (h0 << 4u64) | h1)
+              w = w + 1u64
+              i = i + 3u64
+            } else {
+              ptr_set8(dp, w, dn, c)
+              w = w + 1u64
+              i = i + 1u64
+            }
+          } else {
+            ptr_set8(dp, w, dn, c)
+            w = w + 1u64
+            i = i + 1u64
+          }
+        }
+      }
+    }
+  }
+  return r6_realloc(out, w)
+}
+
+// URL query parameter lookup with percent-decoding ('%XX' and '+' -> ' ').
+export fn http_query_get(query: str, key: str) -> String {
+  if u64(query) == 0u64 || u64(key) == 0u64 { return Handle(0u64) }
+  let n: u64 = r6_len(query)
+  if n == 0u64 { return Handle(0u64) }
+  let mut i: u64 = 0u64
+  while i < n {
+    let mut end: u64 = i
+    let mut eq: i64 = -1i64
+    tether query as p, qn {
+      let mut k: u64 = i
+      while k < qn && ptr_get8(p, k, qn) != 38i64 {
+        if eq < 0i64 && ptr_get8(p, k, qn) == 61i64 {
+          eq = i64(k)
+        }
+        k = k + 1u64
+      }
+      end = k
+    }
+    if eq >= 0i64 {
+      let eq_u: u64 = u64(eq)
+      let kdec: String = hw_url_decode_slice(query, i, eq_u)
+      let matched: i64 = r6_str_eq(kdec, key)
+      r6_free(kdec)
+      if matched != 0i64 {
+        return hw_url_decode_slice(query, eq_u + 1u64, end)
+      }
+    }
+    i = end + 1u64
+  }
+  return Handle(0u64)
+}
+
+// Slice helper for zero-copy HttpReqHdr/FrameHdr consumers.
+export fn http_slice_copy(src: str, off: u64, slen: u64) -> String {
+  let out: Handle = r6_alloc(slen)
+  if slen == 0u64 { return out }
+  tether src as sp, sn {
+    tether out as dp, dn {
+      let mut i: u64 = 0u64
+      while i < slen {
+        ptr_set8(dp, i, dn, ptr_get8(sp, off + i, sn))
+        i = i + 1u64
+      }
+    }
+  }
+  return out
+}
