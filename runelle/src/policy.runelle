@@ -1,0 +1,415 @@
+// Arcana Runelle 1.1.0: Security Policy, Origin Checks, Engine Locator & Ref Rewriting
+module policy
+
+extern fn r4_alloc(bytes: Int) -> Int
+extern fn r4_free(h: Int) -> Int
+extern fn r4_len(h: Int) -> Int
+extern fn r4_get8(h: Int, idx: Int) -> Int
+extern fn r4_set8(h: Int, idx: Int, v: Int) -> Int
+extern fn r4_copy(dst: Int, dst_off: Int, src: Int, src_off: Int, n: Int) -> Int
+
+// Constant-time Bearer token check (delegates to Runelle 1.1.0 url_policy.policy_check_bearer).
+//@needs heap
+fn arc_check_bearer(expected_h: Int, auth_hdr_h: Int) -> Int {
+  if expected_h <= 0 || auth_hdr_h <= 0 { return 0 }
+  return policy_check_bearer(expected_h, auth_hdr_h)
+}
+
+//@needs heap
+fn pol_is_scheme_char(c: Int) -> Int {
+  if (c >= 65 && c <= 90) || (c >= 97 && c <= 122) { return 1 }
+  if c >= 48 && c <= 57 { return 1 }
+  if c == 43 || c == 45 || c == 46 { return 1 }
+  return 0
+}
+
+//@needs heap
+fn pol_is_alpha(c: Int) -> Int {
+  if (c >= 65 && c <= 90) || (c >= 97 && c <= 122) { return 1 }
+  return 0
+}
+
+// Parse host out of authority substring [auth_start, auth_end). Returns owned host string or 0 on invalid.
+//@needs heap
+fn pol_extract_auth_host(uri: Int, auth_start: Int, auth_end: Int) -> Int {
+  if auth_start >= auth_end { return 0 }
+  // Reject userinfo '@' or whitespace/control chars in authority
+  let mut k = auth_start
+  while k < auth_end {
+    let ch = r4_get8(uri, k)
+    if ch == 64 || ch <= 32 || ch >= 127 || ch == 92 { return 0 }
+    k = k + 1
+  }
+  if r4_get8(uri, auth_start) == 91 {
+    // Bracketed IPv6 literal, e.g. [::1] or [::1]:8080
+    let mut rb = -1
+    k = auth_start + 1
+    while k < auth_end {
+      if r4_get8(uri, k) == 93 { rb = k break }
+      k = k + 1
+    }
+    if rb <= auth_start + 1 { return 0 }
+    if rb + 1 < auth_end {
+      if r4_get8(uri, rb + 1) != 58 { return 0 }
+      let mut p = rb + 2
+      if p >= auth_end { return 0 }
+      while p < auth_end {
+        let pc = r4_get8(uri, p)
+        if pc < 48 || pc > 57 { return 0 }
+        p = p + 1
+      }
+    }
+    return str_slice(uri, auth_start, rb + 1)
+  }
+  let mut colon = -1
+  k = auth_start
+  while k < auth_end {
+    if r4_get8(uri, k) == 58 { colon = k break }
+    k = k + 1
+  }
+  let h_end = if colon >= 0 { colon } else { auth_end }
+  if h_end <= auth_start { return 0 }
+  if colon >= 0 {
+    let mut p = colon + 1
+    if p >= auth_end { return 0 }
+    while p < auth_end {
+      let pc = r4_get8(uri, p)
+      if pc < 48 || pc > 57 { return 0 }
+      p = p + 1
+    }
+  }
+  return str_slice(uri, auth_start, h_end)
+}
+
+//@needs heap
+fn pol_is_loopback_host(host: Int) -> Int {
+  if host <= 0 { return 0 }
+  if s_eq_lit(host, "127.0.0.1") != 0 { return 1 }
+  if s_eq_ci_lit(host, "localhost") != 0 { return 1 }
+  if s_eq_lit(host, "[::1]") != 0 { return 1 }
+  if s_eq_lit(host, "::1") != 0 { return 1 }
+  return 0
+}
+
+// Match C# ArcanaApiServer.AllowedOrigin:
+// Missing/blank Origin allowed; otherwise absolute URI with host in {127.0.0.1, localhost, [::1]}.
+//@needs heap
+fn arc_check_origin(origin_hdr_h: Int) -> Int {
+  if origin_hdr_h <= 0 || s_is_blank(origin_hdr_h) != 0 { return 1 }
+  let n = r4_len(origin_hdr_h)
+  if n == 0 || pol_is_alpha(r4_get8(origin_hdr_h, 0)) == 0 { return 0 }
+  let mut i = 1
+  while i < n && pol_is_scheme_char(r4_get8(origin_hdr_h, i)) != 0 {
+    i = i + 1
+  }
+  if i + 2 >= n { return 0 }
+  if r4_get8(origin_hdr_h, i) != 58 || r4_get8(origin_hdr_h, i + 1) != 47 || r4_get8(origin_hdr_h, i + 2) != 47 {
+    return 0
+  }
+  let auth_start = i + 3
+  let mut auth_end = auth_start
+  while auth_end < n {
+    let c = r4_get8(origin_hdr_h, auth_end)
+    if c == 47 || c == 63 || c == 35 { break }
+    auth_end = auth_end + 1
+  }
+  let host = pol_extract_auth_host(origin_hdr_h, auth_start, auth_end)
+  if host <= 0 { return 0 }
+  let ok = pol_is_loopback_host(host)
+  r4_free(host)
+  return ok
+}
+
+// Exact parity with FolioBrowserBackend.cs:30-37 allowed-origin validation.
+//@needs heap
+fn arc_validate_folio_origin(origin_h: Int, allow_private: Int) -> Int {
+  if origin_h <= 0 || r4_len(origin_h) == 0 { return 0 }
+  if s_eq_ci_lit(origin_h, "https://*") != 0 { return 1 }
+  let n = r4_len(origin_h)
+  if pol_is_alpha(r4_get8(origin_h, 0)) == 0 { return 0 }
+  let mut i = 1
+  while i < n && pol_is_scheme_char(r4_get8(origin_h, i)) != 0 {
+    i = i + 1
+  }
+  if i + 2 >= n { return 0 }
+  if r4_get8(origin_h, i) != 58 || r4_get8(origin_h, i + 1) != 47 || r4_get8(origin_h, i + 2) != 47 {
+    return 0
+  }
+  let scheme = str_slice(origin_h, 0, i)
+  let is_https = s_eq_ci_lit(scheme, "https")
+  let is_http = s_eq_ci_lit(scheme, "http")
+  r4_free(scheme)
+  if is_https == 0 && !(allow_private != 0 && is_http != 0) {
+    return 0
+  }
+  let auth_start = i + 3
+  let mut auth_end = auth_start
+  while auth_end < n {
+    let c = r4_get8(origin_h, auth_end)
+    if c == 47 { break }
+    if c == 63 || c == 35 { return 0 }
+    auth_end = auth_end + 1
+  }
+  // Reject query '?' or fragment '#' anywhere in the rest of the origin prefix
+  let mut k = auth_end
+  while k < n {
+    let c = r4_get8(origin_h, k)
+    if c == 63 || c == 35 { return 0 }
+    k = k + 1
+  }
+  let host = pol_extract_auth_host(origin_h, auth_start, auth_end)
+  if host <= 0 { return 0 }
+  if is_https != 0 {
+    r4_free(host)
+    return 1
+  }
+  let lb = pol_is_loopback_host(host)
+  r4_free(host)
+  return lb
+}
+
+// Exact parity with ArcanaFallback.cs:9-10 (http or https absolute URI with non-empty host).
+//@needs heap
+fn arc_validate_fallback_url(url_h: Int) -> Int {
+  if url_h <= 0 || r4_len(url_h) == 0 { return 0 }
+  let u = url_parse(url_h)
+  if url_is_err(u) != 0 {
+    url_free(u)
+    return 0
+  }
+  let sc = url_scheme(u)
+  let h = url_host(u)
+  let ok_sc = if s_eq_lit(sc, "http") != 0 || s_eq_lit(sc, "https") != 0 { 1 } else { 0 }
+  let ok_h = if r4_len(h) > 0 { 1 } else { 0 }
+  r4_free(sc)
+  r4_free(h)
+  url_free(u)
+  if ok_sc != 0 && ok_h != 0 { return 1 }
+  return 0
+}
+
+// Exact parity with FolioBrowserBackend.FormatClientReference (lines 536-545).
+//@needs heap
+fn arc_format_client_ref(prefix_h: Int, broker_ref_h: Int) -> Int {
+  let bn = r4_len(broker_ref_h)
+  if bn > 3 && r4_get8(broker_ref_h, 0) == 102 {
+    let mut marker = -1
+    let mut i = 1
+    while i + 1 < bn {
+      let c = r4_get8(broker_ref_h, i)
+      if c == 101 && r4_get8(broker_ref_h, i + 1) == 45 {
+        marker = i
+        break
+      }
+      if c < 48 || c > 57 { break }
+      i = i + 1
+    }
+    if marker > 1 {
+      let b = buf_with_cap(r4_len(prefix_h) + bn + 4)
+      buf_push_slice(b, broker_ref_h, 0, marker)
+      bp_lit(b, "e_")
+      buf_push_str(b, prefix_h)
+      buf_push_slice(b, broker_ref_h, marker + 2, bn)
+      let out = buf_to_str(b)
+      buf_free(b)
+      return out
+    }
+  }
+  return str_concat(prefix_h, broker_ref_h)
+}
+
+// Exact parity with FolioBrowserBackend.ResolveBrokerReference (lines 547-564).
+// Returns owned broker ref string handle, or -1 if stale/invalid.
+//@needs heap
+fn arc_resolve_broker_ref(prefix_h: Int, client_ref_h: Int) -> Int {
+  if client_ref_h <= 0 || s_is_blank(client_ref_h) != 0 { return -1 }
+  let rn = r4_len(client_ref_h)
+  let pn = r4_len(prefix_h)
+  if rn > 3 && r4_get8(client_ref_h, 0) == 102 {
+    let mut marker = -1
+    let mut i = 1
+    while i + 1 < rn {
+      let c = r4_get8(client_ref_h, i)
+      if c == 101 && r4_get8(client_ref_h, i + 1) == 95 {
+        marker = i
+        break
+      }
+      if c < 48 || c > 57 { break }
+      i = i + 1
+    }
+    if marker > 1 {
+      let rest_start = marker + 2
+      if rn - rest_start < pn { return -1 }
+      let mut j = 0
+      while j < pn {
+        if r4_get8(client_ref_h, rest_start + j) != r4_get8(prefix_h, j) { return -1 }
+        j = j + 1
+      }
+      let b = buf_with_cap(rn)
+      buf_push_slice(b, client_ref_h, 0, marker)
+      bp_lit(b, "e-")
+      buf_push_slice(b, client_ref_h, rest_start + pn, rn)
+      let out = buf_to_str(b)
+      buf_free(b)
+      return out
+    }
+  }
+  if s_starts_with(client_ref_h, prefix_h) == 0 { return -1 }
+  return str_slice(client_ref_h, pn, rn)
+}
+
+// --- EngineLocator.ResolveFolio ---
+
+//@needs fs, heap
+fn pol_probe_dir_for_folio(dir_h: Int, is_win: Int) -> Int {
+  let subs = vec_new()
+  vec_push(subs, "engines/folio/current")
+  vec_push(subs, "engines/folio")
+  vec_push(subs, "engines")
+  vec_push(subs, "")
+  let names = vec_new()
+  if is_win != 0 {
+    vec_push(names, "Folio.ContentHost.exe")
+    vec_push(names, "folio-content-host.exe")
+  } else {
+    vec_push(names, "Folio.ContentHost")
+    vec_push(names, "folio-content-host")
+  }
+  let mut found = -1
+  let mut si = 0
+  while si < vec_len(subs) && found < 0 {
+    let sub = vec_get(subs, si)
+    let base = if r4_len(sub) > 0 { arc_path_join(dir_h, sub) } else { s_clone(dir_h) }
+    let mut ni = 0
+    while ni < vec_len(names) && found < 0 {
+      let cand = arc_path_join(base, vec_get(names, ni))
+      if io_file_exists(cand) != 0 {
+        let rp = arc_realpath(cand)
+        r4_free(cand)
+        found = if rp > 0 { rp } else { -1 }
+      } else {
+        r4_free(cand)
+      }
+      ni = ni + 1
+    }
+    r4_free(base)
+    si = si + 1
+  }
+  let mut k = 0
+  while k < vec_len(subs) { r4_free(vec_get(subs, k)) k = k + 1 }
+  vec_free(subs)
+  k = 0
+  while k < vec_len(names) { r4_free(vec_get(names, k)) k = k + 1 }
+  vec_free(names)
+  return found
+}
+
+//@needs env, fs, heap
+fn pol_try_env_folio(var_lit: Int) -> Int {
+  let val = io_env(var_lit)
+  r4_free(var_lit)
+  if val > 0 && s_is_blank(val) == 0 {
+    let rp = arc_realpath(val)
+    r4_free(val)
+    if rp > 0 {
+      if io_file_exists(rp) != 0 { return rp }
+      r4_free(rp)
+    }
+    return -2
+  }
+  if val > 0 { r4_free(val) }
+  return -1
+}
+
+//@needs env, fs, heap
+fn pol_walk_parents_folio(start_dir: Int, is_win: Int) -> Int {
+  let mut cur = s_clone(start_dir)
+  let mut depth = 0
+  while depth < 32 {
+    let f = pol_probe_dir_for_folio(cur, is_win)
+    if f > 0 {
+      r4_free(cur)
+      return f
+    }
+    let parent = path_dirname(cur)
+    if str_eq(parent, cur) != 0 {
+      r4_free(parent)
+      r4_free(cur)
+      return -1
+    }
+    r4_free(cur)
+    cur = parent
+    depth = depth + 1
+  }
+  r4_free(cur)
+  return -1
+}
+
+//@needs env, fs, heap
+fn arc_resolve_folio_broker(explicit_h: Int) -> Int {
+  if explicit_h > 0 && s_is_blank(explicit_h) == 0 {
+    let rp = arc_realpath(explicit_h)
+    if rp > 0 && io_file_exists(rp) != 0 { return rp }
+    if rp > 0 { r4_free(rp) }
+    return -1
+  }
+  let mut ev = pol_try_env_folio("FOLIO_CONTENT_HOST")
+  if ev > 0 { return ev }
+  if ev == -2 { return -1 }
+  ev = pol_try_env_folio("FOLIO_ENGINE")
+  if ev > 0 { return ev }
+  if ev == -2 { return -1 }
+  ev = pol_try_env_folio("ARCANA_TEST_FOLIO_QUALIFICATION_BROKER")
+  if ev > 0 { return ev }
+  if ev == -2 { return -1 }
+  ev = pol_try_env_folio("ARCANA_TEST_FOLIO_NAVIGATION_BROKER")
+  if ev > 0 { return ev }
+  if ev == -2 { return -1 }
+
+  let is_win = if sys_os_id() == SYS_OS_WINDOWS { 1 } else { 0 }
+  let exe_dir = arc_exe_dir()
+  let mut found = pol_walk_parents_folio(exe_dir, is_win)
+  r4_free(exe_dir)
+  if found > 0 { return found }
+
+  let cwd = arc_cwd()
+  found = pol_walk_parents_folio(cwd, is_win)
+  r4_free(cwd)
+  if found > 0 { return found }
+
+  let path_env = io_env("PATH")
+  if path_env > 0 && r4_len(path_env) > 0 {
+    let sep = if is_win != 0 { 59 } else { 58 }
+    let n = r4_len(path_env)
+    let mut i = 0
+    while i < n && found < 0 {
+      let st = i
+      while i < n && r4_get8(path_env, i) != sep {
+        i = i + 1
+      }
+      if i > st {
+        let dir = str_slice(path_env, st, i)
+        let n1 = if is_win != 0 { "Folio.ContentHost.exe" } else { "Folio.ContentHost" }
+        let c1 = arc_path_join(dir, n1)
+        r4_free(n1)
+        if io_file_exists(c1) != 0 {
+          found = arc_realpath(c1)
+        }
+        r4_free(c1)
+        if found < 0 {
+          let n2 = if is_win != 0 { "folio-content-host.exe" } else { "folio-content-host" }
+          let c2 = arc_path_join(dir, n2)
+          r4_free(n2)
+          if io_file_exists(c2) != 0 {
+            found = arc_realpath(c2)
+          }
+          r4_free(c2)
+        }
+        r4_free(dir)
+      }
+      i = i + 1
+    }
+  }
+  if path_env > 0 { r4_free(path_env) }
+  return found
+}

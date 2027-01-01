@@ -1,0 +1,312 @@
+// Arcana Runelle 1.1.0: Embedded Zero-Dependency Control Panel (GET /panel)
+// Loopback-safe, responsive dark/light UI. NEVER embeds or leaks server bearer tokens.
+module panel
+
+extern fn r4_alloc(bytes: Int) -> Int
+extern fn r4_free(h: Int) -> Int
+extern fn r4_len(h: Int) -> Int
+
+//@needs heap
+fn panel_write_head_css(b: Int) -> Int {
+  bp_lit(b, "<!doctype html><html lang='en' data-theme='dark'><head><meta charset='utf-8'>")
+  bp_lit(b, "<meta name='viewport' content='width=device-width,initial-scale=1'>")
+  bp_lit(b, "<title>Arcana Control Panel</title><style>")
+  bp_lit(b, ":root{--bg:#0d1117;--bg2:#161b22;--bg3:#1f2630;--bd:#30363d;--tx:#e6edf3;--tx2:#8b949e;--ac:#4f8cff;--ac2:#2563eb;--ok:#2ea043;--wn:#d29922;--er:#f85149;--rd:10px;--mo:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace}")
+  bp_lit(b, "[data-theme='light']{--bg:#f4f6f9;--bg2:#ffffff;--bg3:#eef1f6;--bd:#d0d7de;--tx:#1f2328;--tx2:#57606a;--ac:#2563eb;--ac2:#1d4ed8;--ok:#1a7f37;--wn:#9a6700;--er:#cf222e}")
+  bp_lit(b, "*{box-sizing:border-box}html,body{margin:0;padding:0;background:var(--bg);color:var(--tx);font:13px/1.45 system-ui,-apple-system,Segoe UI,Roboto,sans-serif}")
+  bp_lit(b, "button,input,select,textarea{font:inherit;color:var(--tx);background:var(--bg3);border:1px solid var(--bd);border-radius:6px;padding:5px 8px}")
+  bp_lit(b, "button{cursor:pointer;white-space:nowrap}button:hover:not(:disabled){border-color:var(--ac)}button:disabled{opacity:.5;cursor:not-allowed}")
+  bp_lit(b, "button.pri{background:var(--ac);border-color:var(--ac);color:#fff}button.pri:hover:not(:disabled){background:var(--ac2)}")
+  bp_lit(b, "button.dng{color:var(--er);border-color:var(--er)}button.sm{padding:3px 6px;font-size:12px}")
+  bp_lit(b, "textarea{width:100%;font-family:var(--mo);font-size:12px;resize:vertical}pre,code{font-family:var(--mo);font-size:12px}")
+  bp_lit(b, "pre{margin:6px 0 0;padding:8px;background:var(--bg);border:1px solid var(--bd);border-radius:6px;overflow:auto;max-height:260px;white-space:pre-wrap;word-break:break-word}")
+  bp_lit(b, ".top{display:flex;flex-wrap:wrap;gap:8px;align-items:center;padding:10px 14px;background:var(--bg2);border-bottom:1px solid var(--bd);position:sticky;top:0;z-index:10}")
+  bp_lit(b, ".brand{display:flex;align-items:center;gap:8px;font-weight:700;font-size:14px;margin-right:6px}")
+  bp_lit(b, ".logo{width:22px;height:22px;border-radius:6px;background:linear-gradient(135deg,#4f8cff,#7c3aed);display:inline-flex;align-items:center;justify-content:center;color:#fff;font-size:12px}")
+  bp_lit(b, ".pill{font-size:11px;padding:2px 8px;border-radius:99px;border:1px solid var(--bd);background:var(--bg3);color:var(--tx2)}")
+  bp_lit(b, ".pill.ok{color:var(--ok);border-color:var(--ok)}.pill.er{color:var(--er);border-color:var(--er)}")
+  bp_lit(b, ".row{display:flex;flex-wrap:wrap;gap:6px;align-items:center}.grow{flex:1;min-width:140px}.sp{flex:1}")
+  bp_lit(b, ".nav{padding:8px 14px;background:var(--bg2);border-bottom:1px solid var(--bd);display:flex;flex-direction:column;gap:8px}")
+  bp_lit(b, ".tabs{display:flex;flex-wrap:wrap;gap:6px;align-items:center}")
+  bp_lit(b, ".tab{display:inline-flex;align-items:center;gap:6px;padding:4px 8px;border-radius:99px;border:1px solid var(--bd);background:var(--bg3);max-width:260px}")
+  bp_lit(b, ".tab.act{border-color:var(--ac);background:color-mix(in srgb,var(--ac) 16%,var(--bg3))}.tab span{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}")
+  bp_lit(b, ".grid{display:grid;grid-template-columns:minmax(320px,1fr) minmax(360px,1.25fr);gap:12px;padding:12px 14px;max-width:1680px;margin:0 auto}")
+  bp_lit(b, "@media(max-width:980px){.grid{grid-template-columns:1fr}}")
+  bp_lit(b, ".col{display:flex;flex-direction:column;gap:12px;min-width:0}")
+  bp_lit(b, ".card{background:var(--bg2);border:1px solid var(--bd);border-radius:var(--rd);padding:10px 12px;min-width:0}")
+  bp_lit(b, ".ch{display:flex;flex-wrap:wrap;gap:6px;align-items:center;justify-content:space-between;margin-bottom:8px}")
+  bp_lit(b, ".ch h2{margin:0;font-size:13px;font-weight:600;letter-spacing:.01em}")
+  bp_lit(b, ".shot-wrap{background:var(--bg);border:1px solid var(--bd);border-radius:6px;min-height:180px;display:flex;align-items:center;justify-content:center;overflow:hidden;position:relative}")
+  bp_lit(b, ".shot-wrap img{max-width:100%;height:auto;display:block;cursor:crosshair}")
+  bp_lit(b, ".muted{color:var(--tx2);font-size:12px}.err{color:var(--er);font-size:12px}")
+  bp_lit(b, ".log{max-height:220px;overflow:auto;background:var(--bg);border:1px solid var(--bd);border-radius:6px;padding:4px 6px;font-family:var(--mo);font-size:11.5px}")
+  bp_lit(b, ".log-row{padding:3px 2px;border-bottom:1px solid color-mix(in srgb,var(--bd) 55%,transparent);word-break:break-word}")
+  bp_lit(b, ".tree{max-height:340px;overflow:auto;border:1px solid var(--bd);border-radius:6px;background:var(--bg)}")
+  bp_lit(b, ".el{display:flex;flex-wrap:wrap;gap:6px;align-items:center;padding:6px 8px;border-bottom:1px solid color-mix(in srgb,var(--bd) 50%,transparent)}")
+  bp_lit(b, ".el code{color:var(--ac);font-weight:600}.el .role{font-size:11px;padding:1px 5px;border-radius:4px;background:var(--bg3);border:1px solid var(--bd)}")
+  bp_lit(b, ".el input{padding:2px 6px;font-size:12px;width:120px}.tag-dis{color:var(--wn);font-size:11px}.tag-sec{color:var(--er);font-size:11px}")
+  bp_lit(b, ".subtabs{display:flex;flex-wrap:wrap;gap:4px;margin-bottom:8px}.subtabs button.act{background:var(--ac);border-color:var(--ac);color:#fff}")
+  bp_lit(b, ".hide{display:none!important}.list{display:flex;flex-direction:column;gap:6px;margin:6px 0}")
+  bp_lit(b, ".item{display:flex;flex-wrap:wrap;gap:6px;align-items:center;justify-content:space-between;padding:5px 8px;background:var(--bg);border:1px solid var(--bd);border-radius:6px}")
+  bp_lit(b, "ol.insp{margin:6px 0;padding-left:20px;max-height:220px;overflow:auto;font-family:var(--mo);font-size:11.5px}ol.insp li{margin-bottom:4px}")
+  bp_lit(b, "</style></head><body>")
+  return 0
+}
+
+//@needs heap
+fn panel_write_body(b: Int) -> Int {
+  // Header / Auth bar
+  bp_lit(b, "<header class='top'><div class='brand'><span class='logo'>A</span>Arcana Control Panel</div>")
+  bp_lit(b, "<span id='healthPill' class='pill'>Disconnected</span><div class='sp'></div>")
+  bp_lit(b, "<div class='row'><input id='tokInput' type='password' autocomplete='off' placeholder='Bearer token (or #token=...)' style='width:210px'>")
+  bp_lit(b, "<button id='tokToggle' class='sm' type='button'>Show</button>")
+  bp_lit(b, "<button id='connectBtn' class='pri sm' type='button'>Connect</button>")
+  bp_lit(b, "<button id='clearTokBtn' class='sm' type='button'>Clear</button>")
+  bp_lit(b, "<button id='themeBtn' class='sm' type='button'>Light</button></div></header>")
+
+  // Tabs & Navigation bar
+  bp_lit(b, "<section class='nav'><div class='row'><div id='tabsBar' class='tabs grow'></div>")
+  bp_lit(b, "<button id='refreshTabsBtn' class='sm' type='button'>Refresh Tabs</button>")
+  bp_lit(b, "<input id='newTabUrl' placeholder='https://... or about:blank' style='width:200px'>")
+  bp_lit(b, "<button id='newTabBtn' class='pri sm' type='button'>+ New Tab</button>")
+  bp_lit(b, "<button id='newHtmlToggle' class='sm' type='button'>+ Inline HTML</button></div>")
+  bp_lit(b, "<div id='inlineHtmlRow' class='row hide'><textarea id='newTabHtml' rows='3' placeholder='<!doctype html><html><body>Hello</body></html>'></textarea>")
+  bp_lit(b, "<button id='createHtmlBtn' class='pri sm' type='button'>Create Inline Page</button></div>")
+  bp_lit(b, "<div class='row'><button id='backBtn' class='sm' type='button' title='Back'>&larr;</button>")
+  bp_lit(b, "<button id='fwdBtn' class='sm' type='button' title='Forward'>&rarr;</button>")
+  bp_lit(b, "<button id='reloadBtn' class='sm' type='button' title='Reload'>&#x21bb;</button>")
+  bp_lit(b, "<input id='urlInput' class='grow' placeholder='Navigate active tab URL (e.g. about:blank or allowed HTTPS URL)'>")
+  bp_lit(b, "<button id='goBtn' class='pri sm' type='button'>Go</button>")
+  bp_lit(b, "<input id='vpW' type='number' min='1' max='8192' value='1280' style='width:68px' aria-label='Viewport width'>")
+  bp_lit(b, "<span class='muted'>&times;</span>")
+  bp_lit(b, "<input id='vpH' type='number' min='1' max='8192' value='720' style='width:68px' aria-label='Viewport height'>")
+  bp_lit(b, "<button id='vpBtn' class='sm' type='button'>Viewport</button>")
+  bp_lit(b, "<button id='closeTabBtn' class='dng sm' type='button'>Close Tab</button></div>")
+  bp_lit(b, "<div id='statusLine' class='muted'>Enter your Bearer token (from the Arcana startup JSON line) or open /panel#token=&lt;TOKEN&gt;.</div></section>")
+
+  // Main grid
+  bp_lit(b, "<main class='grid'><div class='col'>")
+
+  // Screenshot card
+  bp_lit(b, "<section class='card'><div class='ch'><h2>Live Screenshot</h2><div class='row'>")
+  bp_lit(b, "<button id='shotBtn' class='pri sm' type='button'>Capture</button>")
+  bp_lit(b, "<button id='shotAutoBtn' class='sm' type='button'>Auto Off</button>")
+  bp_lit(b, "<span id='shotMeta' class='muted'>No frame</span></div></div>")
+  bp_lit(b, "<div class='shot-wrap'><img id='shotImg' class='hide' alt='Active page screenshot'><span id='shotEmpty' class='muted'>Select a tab and capture a screenshot or enable WS screencast.</span></div>")
+  bp_lit(b, "<div class='row' style='margin-top:8px'><input id='clickX' type='number' step='1' placeholder='x' style='width:70px'>")
+  bp_lit(b, "<input id='clickY' type='number' step='1' placeholder='y' style='width:70px'>")
+  bp_lit(b, "<button id='clickAtBtn' class='sm' type='button'>Click At</button>")
+  bp_lit(b, "<input id='keyInput' placeholder='Key (Enter)' style='width:105px'><button id='keyBtn' class='sm' type='button'>Press</button>")
+  bp_lit(b, "<input id='typeInput' placeholder='Type text' style='width:110px'><button id='typeBtn' class='sm' type='button'>Type</button>")
+  bp_lit(b, "<input id='scrollY' type='number' value='240' style='width:70px'><button id='scrollBtn' class='sm' type='button'>Scroll Y</button></div></section>")
+
+  // WebSocket Stream card
+  bp_lit(b, "<section class='card'><div class='ch'><h2>WebSocket Events &amp; Console</h2><div class='row'>")
+  bp_lit(b, "<span id='wsPill' class='pill'>WS Idle</span>")
+  bp_lit(b, "<select id='wsFilter'><option value=''>All events</option><option value='Runtime.consoleAPICalled'>Console</option><option value='Page.screencastFrame'>Screencast</option><option value='Network.requestWillBeSent'>Network</option></select>")
+  bp_lit(b, "<button id='wsConnBtn' class='pri sm' type='button'>Connect WS</button>")
+  bp_lit(b, "<button id='wsLogsBtn' class='sm' type='button'>Fetch Logs</button>")
+  bp_lit(b, "<button id='wsClearBtn' class='sm' type='button'>Clear</button></div></div>")
+  bp_lit(b, "<div id='wsLog' class='log'><div class='muted'>Not connected. Uses Sec-WebSocket-Protocol auth (token never placed in URL).</div></div></section>")
+
+  // Session Inspector card
+  bp_lit(b, "<section class='card'><div class='ch'><h2>Session Inspector</h2><button id='inspClearBtn' class='sm' type='button'>Clear History</button></div>")
+  bp_lit(b, "<ol id='inspList' class='insp'></ol></section>")
+  bp_lit(b, "</div><div class='col'>")
+
+  // Right column sub-panel tabs (all cards live in DOM, switchable for compact screens)
+  bp_lit(b, "<section class='card'><div class='ch'><h2>DOM Snapshot &amp; Actions</h2><div class='row'>")
+  bp_lit(b, "<input id='snapFilter' placeholder='Filter ref / role / name' style='width:160px'>")
+  bp_lit(b, "<button id='snapBtn' class='pri sm' type='button'>Capture Snapshot</button>")
+  bp_lit(b, "<button id='findBtn' class='sm' type='button'>Find</button></div></div>")
+  bp_lit(b, "<div id='snapMeta' class='muted'>No snapshot yet.</div>")
+  bp_lit(b, "<details style='margin:6px 0'><summary class='muted'>Page text preview</summary><pre id='snapText'></pre></details>")
+  bp_lit(b, "<div id='snapTree' class='tree'><div class='el muted'>Capture a snapshot to inspect elements and run Click / Fill / Select.</div></div>")
+  bp_lit(b, "<details style='margin-top:8px'><summary class='muted'>Cookies &amp; Storage</summary><div class='row' style='margin:6px 0'>")
+  bp_lit(b, "<button id='getCookiesBtn' class='sm' type='button'>GET Cookies</button><button id='putCookiesBtn' class='sm' type='button'>PUT Cookies</button>")
+  bp_lit(b, "<button id='getStorageBtn' class='sm' type='button'>GET Storage</button><button id='putStorageBtn' class='sm' type='button'>PUT Storage</button></div>")
+  bp_lit(b, "<textarea id='stateBox' rows='4' placeholder='Cookies array or storage state JSON'></textarea></details></section>")
+
+  // CDP Console card
+  bp_lit(b, "<section class='card'><div class='ch'><h2>CDP Request Console</h2><div class='row'>")
+  bp_lit(b, "<button class='sm cdp-pre' data-m='Page.getLayoutMetrics' data-p='{}' type='button'>LayoutMetrics</button>")
+  bp_lit(b, "<button class='sm cdp-pre' data-m='Runtime.evaluate' data-p='{&quot;expression&quot;:&quot;document.title&quot;}' type='button'>Runtime.evaluate</button>")
+  bp_lit(b, "<button class='sm cdp-pre' data-m='DOM.getDocument' data-p='{}' type='button'>DOM.getDocument</button></div></div>")
+  bp_lit(b, "<div class='row'><input id='cdpMethod' class='grow' value='Page.getLayoutMetrics' placeholder='CDP method'>")
+  bp_lit(b, "<button id='cdpSendBtn' class='pri sm' type='button'>Send CDP</button></div>")
+  bp_lit(b, "<textarea id='cdpParams' rows='2' style='margin-top:6px'>{}</textarea>")
+  bp_lit(b, "<div class='row' style='margin-top:6px'><input id='evalInput' class='grow' placeholder='Quick JS evaluate (document.title)'>")
+  bp_lit(b, "<button id='evalBtn' class='sm' type='button'>Evaluate</button></div>")
+  bp_lit(b, "<pre id='cdpOut'>Ready.</pre></section>")
+
+  // Workspaces & Routines manager card
+  bp_lit(b, "<section class='card'><div class='ch'><h2>Workspaces &amp; Routines</h2><div class='row'>")
+  bp_lit(b, "<button id='expPresetsBtn' class='sm' type='button'>Export JSON</button>")
+  bp_lit(b, "<button id='impPresetsBtn' class='sm' type='button'>Import JSON</button>")
+  bp_lit(b, "<input id='impFile' type='file' accept='application/json' class='hide'></div></div>")
+  bp_lit(b, "<div class='subtabs'><button id='tabWsBtn' class='sm act' type='button'>Workspaces</button><button id='tabRtBtn' class='sm' type='button'>Routines</button></div>")
+
+  // Workspaces pane
+  bp_lit(b, "<div id='paneWs'><div class='row'><input id='wsName' class='grow' placeholder='Workspace name (up to 50 HTTP/S tabs)'>")
+  bp_lit(b, "<button id='wsSaveBtn' class='pri sm' type='button'>Save Current Tabs</button></div>")
+  bp_lit(b, "<div id='wsList' class='list'></div><ol id='wsResults' class='insp'></ol><div id='wsStatus' class='muted'></div></div>")
+
+  // Routines pane
+  bp_lit(b, "<div id='paneRt' class='hide'><div class='row'><input id='rtName' class='grow' placeholder='Routine name'>")
+  bp_lit(b, "<button id='rtSaveBtn' class='pri sm' type='button'>Save</button><button id='rtDelBtn' class='dng sm' type='button'>Delete</button>")
+  bp_lit(b, "<button id='rtPreviewBtn' class='sm' type='button'>Preview</button></div>")
+  bp_lit(b, "<div id='rtList' class='list'></div>")
+  bp_lit(b, "<textarea id='rtEditor' rows='6'></textarea>")
+  bp_lit(b, "<div id='rtForm' style='margin-top:6px'></div><div id='rtStatus' class='muted'></div></div>")
+
+  bp_lit(b, "</section></div></main>")
+  return 0
+}
+
+//@needs heap
+fn panel_write_js_core(b: Int) -> Int {
+  bp_lit(b, "<script>(()=>{'use strict';")
+  bp_lit(b, "const $=id=>document.getElementById(id);")
+  bp_lit(b, "const el=(t,txt,cls)=>{const n=document.createElement(t);if(txt!==undefined&&txt!==null)n.textContent=String(txt);if(cls)n.className=cls;return n;};")
+  bp_lit(b, "const btn=(txt,fn,cls='sm')=>{const b=el('button',txt,cls);b.type='button';b.onclick=fn;return b;};")
+  bp_lit(b, "const MAX_ITEMS=50,PROFILE='default';")
+  bp_lit(b, "const S={token:'',activeId:'',tabs:[],snap:null,ws:null,shotUrl:'',shotTimer:0,wsLogs:[],insp:[],serial:0,rtRun:null};")
+  bp_lit(b, "const reason=e=>({'stale_reference':'Page changed. Refresh the target.','approval_required':'Approval required','handoff_required':'Open explicitly in default browser','policy_refused':'Blocked by policy'})[e?.code]||(e?.status===403?'Blocked by policy':(e?.message||'Page operation failed'));")
+  bp_lit(b, "const setStatus=(msg,isErr=false)=>{const s=$('statusLine');s.textContent=msg;s.className=isErr?'err':'muted';};")
+  bp_lit(b, "const webUrl=v=>{if(typeof v!=='string'||!/^https?:\\/\\//i.test(v)||/[\\s\\\\]/.test(v))throw new Error('Invalid HTTP(S) URL');const u=new URL(v);if(u.username||u.password)throw new Error('Credentials not allowed');return u;};")
+  bp_lit(b, "const label=v=>{if(typeof v!=='string'||!v.trim()||v.trim().length>120)throw new Error('Invalid name');return v.trim();};")
+  bp_lit(b, "const originOf=u=>{try{return webUrl(u).origin.slice(0,256);}catch{return '';}};")
+  bp_lit(b, "function loadLib(kind,val){const key=JSON.stringify(['arcana.v1',PROFILE,kind]);const rd=()=>{try{return new Map(JSON.parse(localStorage.getItem(key)||'[]').map(([k,v])=>[label(k),val(v)]));}catch{return new Map();}};const wr=m=>localStorage.setItem(key,JSON.stringify([...m]));return{list:()=>[...rd().keys()],all:()=>[...rd().entries()],get:k=>rd().get(label(k)),save:(k,v)=>wr(rd().set(label(k),val(v))),remove:k=>{const m=rd();m.delete(label(k));wr(m);},rename:(a,b)=>{const m=rd();b=label(b);if(!m.has(a)||m.has(b))throw new Error('Unknown or duplicate name');m.set(b,m.get(a));m.delete(a);wr(m);}};}")
+  bp_lit(b, "function valWs(item){const tabs=item?.tabs,active=item?.active;if(!Array.isArray(tabs)||!tabs.length||tabs.length>MAX_ITEMS)throw new Error('Invalid tabs');if(!Number.isInteger(active)||active<0||active>=tabs.length)throw new Error('Invalid active index');return{active,tabs:tabs.map(t=>{const u=webUrl(t.url);if(u.search||u.hash)throw new Error('Query/fragment disallowed');return{url:u.href,title:String(t.title||'').slice(0,200)};})};}")
+  bp_lit(b, "function valRt(steps){if(!Array.isArray(steps)||!steps.length||steps.length>MAX_ITEMS)throw new Error('Invalid steps');return steps.map(st=>{const u=webUrl(st.url);if(u.search||u.hash)throw new Error('Query/fragment disallowed');if(st.op==='navigate')return{op:'navigate',url:u.href};if(!['click','fill','select'].includes(st.op))throw new Error('Invalid op');const o={op:st.op,url:u.href,role:label(st.role),name:label(st.name)};if(st.op!=='click')o.input=label(st.input);return o;});}")
+  bp_lit(b, "const wsStore=loadLib('workspaces',valWs),rtStore=loadLib('routines',valRt);")
+  bp_lit(b, "function recordInsp(op,pageId,extra,fn){const e={id:++S.serial,time:new Date().toISOString(),op,pageId,target:extra.ref||'',origin:originOf(extra.url),state:'Pending',snapshot:null};S.insp.push(e);if(S.insp.length>100)S.insp.shift();renderInsp();return fn().then(r=>{if(op==='snapshot'&&r&&!r.sensitive&&Array.isArray(r.elements)){e.snapshot={origin:originOf(r.url),truncated:!!r.truncated||r.elements.length>80,elements:r.elements.slice(0,80).map(x=>(!x||x.sensitive||x.type==='password')?'[hidden]':[x.reference,x.role||x.tag,x.name].filter(v=>typeof v==='string').map(v=>v.slice(0,100)).join(' '))};}e.state='Succeeded';renderInsp();return r;}).catch(err=>{e.state=reason(err);renderInsp();throw err;});}")
+  bp_lit(b, "function renderInsp(){const ol=$('inspList');ol.replaceChildren(...S.insp.slice().reverse().map(r=>{const li=el('li',[r.time.slice(11,19),r.op,r.pageId?('['+r.pageId.slice(0,8)+']'):'',r.target,r.origin,r.state].filter(Boolean).join(' '));if(r.snapshot){const d=el('details');d.append(el('summary','Snapshot'),el('pre',JSON.stringify(r.snapshot,null,2)));li.append(d);}return li;}));}")
+  bp_lit(b, "async function api(method,path,opts={}){if(!S.token)throw Object.assign(new Error('Bearer token required'),{status:401});const headers={Authorization:'Bearer '+S.token};let body;if(opts.body!==undefined){headers['Content-Type']='application/json';body=JSON.stringify(opts.body);}const res=await fetch(path,{method,headers,body,signal:opts.signal});if(opts.raw)return res;const txt=await res.text();let data=null;try{data=txt?JSON.parse(txt):null;}catch{data=txt;}if(!res.ok){const er=data?.error;throw Object.assign(new Error(er?.message||('HTTP '+res.status)),{code:er?.code,status:res.status,data});}return data;}")
+  bp_lit(b, "function needPage(){if(!S.activeId)throw new Error('Select or create a tab first.');return S.activeId;}")
+  bp_lit(b, "function applyTheme(t){document.documentElement.dataset.theme=t;$('themeBtn').textContent=t==='dark'?'Light':'Dark';try{localStorage.setItem('arcana.panel.theme',t);}catch{}}")
+  bp_lit(b, "try{const st=localStorage.getItem('arcana.panel.theme');applyTheme(st==='light'||st==='dark'?st:(matchMedia('(prefers-color-scheme:light)').matches?'light':'dark'));}catch{}")
+  bp_lit(b, "$('themeBtn').onclick=()=>applyTheme(document.documentElement.dataset.theme==='dark'?'light':'dark');")
+  return 0
+}
+
+//@needs heap
+fn panel_write_js_features(b: Int) -> Int {
+  // Connect / Tabs / Nav
+  bp_lit(b, "async function checkHealth(){try{const h=await api('GET','/v1/health');const p=$('healthPill');p.textContent=(h.apiVersion||'v1')+' '+(h.engine?.product||'ready');p.className='pill ok';setStatus('Connected to Arcana loopback API.');await refreshTabs();}catch(e){const p=$('healthPill');p.textContent='Auth / Error';p.className='pill er';setStatus(reason(e),true);}}")
+  bp_lit(b, "async function refreshTabs(){try{const list=await api('GET','/v1/tabs');S.tabs=Array.isArray(list)?list:[];if(S.activeId&&!S.tabs.some(t=>t.targetId===S.activeId))S.activeId='';if(!S.activeId&&S.tabs.length)S.activeId=S.tabs[0].targetId;renderTabs();}catch(e){setStatus(reason(e),true);}}")
+  bp_lit(b, "function renderTabs(){const bar=$('tabsBar');bar.replaceChildren(...S.tabs.map(t=>{const chip=el('div','','tab'+(t.targetId===S.activeId?' act':''));const lbl=el('span',t.title||t.url||t.targetId);chip.title=(t.title||'')+' '+t.url+' ('+t.targetId+')';chip.onclick=()=>{S.activeId=t.targetId;$('urlInput').value=t.url||'';renderTabs();if(S.ws)connectWs();};chip.append(lbl);return chip;}));if(!S.tabs.length)bar.append(el('span','No open tabs','muted'));const act=S.tabs.find(t=>t.targetId===S.activeId);if(act)$('urlInput').value=act.url||'';}")
+  bp_lit(b, "async function createPage(payload){const r=await recordInsp('createPage','',{url:payload.url},()=>api('POST','/v1/pages',{body:payload}));S.activeId=r.pageId;await refreshTabs();setStatus('Created page '+r.pageId);return r;}")
+  bp_lit(b, "$('newTabBtn').onclick=()=>createPage($('newTabUrl').value.trim()?{url:$('newTabUrl').value.trim()}:{}).catch(e=>setStatus(reason(e),true));")
+  bp_lit(b, "$('newHtmlToggle').onclick=()=>$('inlineHtmlRow').classList.toggle('hide');")
+  bp_lit(b, "$('createHtmlBtn').onclick=()=>createPage({html:$('newTabHtml').value||'<!doctype html><body>Arcana</body>'}).catch(e=>setStatus(reason(e),true));")
+  bp_lit(b, "$('refreshTabsBtn').onclick=()=>refreshTabs();")
+  bp_lit(b, "$('closeTabBtn').onclick=async()=>{try{const id=needPage();await recordInsp('closePage',id,{},()=>api('DELETE','/v1/pages/'+id));disconnectWs();S.activeId='';S.snap=null;await refreshTabs();setStatus('Closed tab');}catch(e){setStatus(reason(e),true);}};")
+  bp_lit(b, "const navOp=(op,body)=>async()=>{try{const id=needPage();await recordInsp(op,id,{url:body?.url},()=>api('POST','/v1/pages/'+id+'/'+op,{body:body||{}}));await refreshTabs();setStatus(op+' OK');}catch(e){setStatus(reason(e),true);}};")
+  bp_lit(b, "$('backBtn').onclick=navOp('back');$('fwdBtn').onclick=navOp('forward');$('reloadBtn').onclick=navOp('reload');")
+  bp_lit(b, "$('goBtn').onclick=()=>navOp('navigate',{url:$('urlInput').value.trim()})();")
+  bp_lit(b, "$('vpBtn').onclick=async()=>{try{const id=needPage();await api('POST','/v1/pages/'+id+'/viewport',{body:{width:Number($('vpW').value)||1280,height:Number($('vpH').value)||720}});setStatus('Viewport updated');}catch(e){setStatus(reason(e),true);}};")
+
+  // Screenshot viewer + input
+  bp_lit(b, "function showShotBlob(blob,note){if(S.shotUrl)URL.revokeObjectURL(S.shotUrl);S.shotUrl=URL.createObjectURL(blob);$('shotImg').src=S.shotUrl;$('shotImg').classList.remove('hide');$('shotEmpty').classList.add('hide');$('shotMeta').textContent=note;}")
+  bp_lit(b, "async function captureShot(){try{const id=needPage();const res=await api('GET','/v1/pages/'+id+'/screenshot',{raw:true});if(!res.ok){const t=await res.text();throw new Error(t||('HTTP '+res.status));}const blob=await res.blob();showShotBlob(blob,Math.round(blob.size/1024)+' KiB '+new Date().toLocaleTimeString());}catch(e){setStatus(reason(e),true);}}")
+  bp_lit(b, "$('shotBtn').onclick=()=>captureShot();")
+  bp_lit(b, "$('shotAutoBtn').onclick=()=>{if(S.shotTimer){clearInterval(S.shotTimer);S.shotTimer=0;$('shotAutoBtn').textContent='Auto Off';}else{S.shotTimer=setInterval(captureShot,1500);$('shotAutoBtn').textContent='Auto On';captureShot();}};")
+  bp_lit(b, "$('shotImg').onclick=ev=>{const r=ev.target.getBoundingClientRect();if(!r.width||!r.height)return;const sx=ev.target.naturalWidth/r.width,sy=ev.target.naturalHeight/r.height;$('clickX').value=Math.round((ev.clientX-r.left)*sx);$('clickY').value=Math.round((ev.clientY-r.top)*sy);};")
+  bp_lit(b, "$('clickAtBtn').onclick=async()=>{try{const id=needPage();await recordInsp('clickAt',id,{},()=>api('POST','/v1/pages/'+id+'/click-at',{body:{x:Number($('clickX').value)||0,y:Number($('clickY').value)||0}}));setStatus('click-at OK');}catch(e){setStatus(reason(e),true);}};")
+  bp_lit(b, "$('keyBtn').onclick=async()=>{try{const id=needPage();await recordInsp('press',id,{},()=>api('POST','/v1/pages/'+id+'/press',{body:{key:$('keyInput').value||'Enter'}}));setStatus('press OK');}catch(e){setStatus(reason(e),true);}};")
+  bp_lit(b, "$('typeBtn').onclick=async()=>{try{const id=needPage();await recordInsp('typeText',id,{},()=>api('POST','/v1/pages/'+id+'/type',{body:{value:$('typeInput').value}}));setStatus('type OK');}catch(e){setStatus(reason(e),true);}};")
+  bp_lit(b, "$('scrollBtn').onclick=async()=>{try{const id=needPage();await recordInsp('scroll',id,{},()=>api('POST','/v1/pages/'+id+'/scroll',{body:{deltaX:0,deltaY:Number($('scrollY').value)||0}}));setStatus('scroll OK');}catch(e){setStatus(reason(e),true);}};")
+
+  // WebSocket event stream (Sec-WebSocket-Protocol auth)
+  bp_lit(b, "function pushLog(txt){S.wsLogs.push(txt);if(S.wsLogs.length>200)S.wsLogs.shift();const box=$('wsLog');box.replaceChildren(...S.wsLogs.map(m=>el('div',m,'log-row')));box.scrollTop=box.scrollHeight;}")
+  bp_lit(b, "function disconnectWs(){if(S.ws){try{S.ws.close(1000,'panel disconnect');}catch{}S.ws=null;}$('wsPill').textContent='WS Idle';$('wsPill').className='pill';$('wsConnBtn').textContent='Connect WS';}")
+  bp_lit(b, "function connectWs(){disconnectWs();let id;try{id=needPage();}catch(e){setStatus(e.message,true);return;}if(!S.token){setStatus('Enter Bearer token first.',true);return;}const proto=location.protocol==='https:'?'wss:':'ws:';const flt=$('wsFilter').value;const q='pageId='+encodeURIComponent(id)+(flt?'&event='+encodeURIComponent(flt):'');const ws=new WebSocket(proto+'//'+location.host+'/v1/events?'+q,['arcana-v1','arcana-bearer.'+S.token]);S.ws=ws;$('wsPill').textContent='Connecting';ws.onopen=()=>{$('wsPill').textContent='WS Live';$('wsPill').className='pill ok';$('wsConnBtn').textContent='Disconnect';pushLog('[ws open] '+q);};ws.onmessage=ev=>{let d=null;try{d=JSON.parse(ev.data);}catch{}if(d?.name==='Page.screencastFrame'&&d?.data?.data){$('shotImg').src='data:image/png;base64,'+d.data.data;$('shotImg').classList.remove('hide');$('shotEmpty').classList.add('hide');$('shotMeta').textContent='WS seq #'+(d.data.metadata?.sequence??'?');pushLog('[screencast] seq='+(d.data.metadata?.sequence??'?'));}else{pushLog(String(ev.data).slice(0,500));}};ws.onclose=ev=>{$('wsPill').textContent='WS Closed ('+ev.code+')';$('wsPill').className='pill';$('wsConnBtn').textContent='Connect WS';if(S.ws===ws)S.ws=null;pushLog('[ws close] code='+ev.code);};ws.onerror=()=>{pushLog('[ws error]');};}")
+  bp_lit(b, "$('wsConnBtn').onclick=()=>S.ws?disconnectWs():connectWs();")
+  bp_lit(b, "$('wsClearBtn').onclick=()=>{S.wsLogs=[];$('wsLog').replaceChildren();};")
+  bp_lit(b, "$('wsLogsBtn').onclick=async()=>{try{const id=needPage();const logs=await api('GET','/v1/pages/'+id+'/logs');S.wsLogs=[];(Array.isArray(logs)?logs:[]).slice(-100).forEach(x=>pushLog(JSON.stringify(x).slice(0,400)));}catch(e){setStatus(reason(e),true);}};")
+
+  // Snapshot tree + interactive actions
+  bp_lit(b, "function renderSnap(){const s=S.snap;if(!s)return;$('snapMeta').textContent=[s.title||'(untitled)',s.url||'',(s.elements||[]).length+' elements',s.truncated?'[truncated]':'',s.sensitive?'[sensitive]':''].filter(Boolean).join(' · ');$('snapText').textContent=s.text||'';const q=$('snapFilter').value.trim().toLowerCase();const box=$('snapTree');const els=(s.elements||[]).filter(e=>!q||JSON.stringify([e.reference,e.role,e.tag,e.name]).toLowerCase().includes(q));if(!els.length){box.replaceChildren(el('div','No matching elements.','el muted'));return;}box.replaceChildren(...els.slice(0,200).map(e=>{const row=el('div','','el');const hidden=e.sensitive||e.type==='password';row.append(el('code',e.reference||'?'),el('span',e.role||e.tag||'node','role'),el('span',hidden?'[hidden]':(e.name||'(unnamed)')));if(hidden)row.append(el('span','sensitive','tag-sec'));if(e.disabled)row.append(el('span','disabled','tag-dis'));if(e.reference&&!hidden&&!e.disabled){const ref=e.reference;row.append(btn('Click',async()=>{try{await recordInsp('click',S.activeId,{ref},()=>api('POST','/v1/pages/'+S.activeId+'/click',{body:{ref}}));setStatus('Clicked '+ref);await refreshTabs();}catch(er){setStatus(reason(er),true);}}));row.append(btn('Hover',async()=>{try{await api('POST','/v1/pages/'+S.activeId+'/hover',{body:{ref}});setStatus('Hovered '+ref);}catch(er){setStatus(reason(er),true);}}));const tag=String(e.tag||'').toLowerCase(),role=String(e.role||'').toLowerCase();if(tag==='input'||tag==='textarea'||role==='textbox'||role==='searchbox'){const inp=el('input');inp.placeholder='Value';row.append(inp,btn('Fill',async()=>{try{await recordInsp('fill',S.activeId,{ref},()=>api('POST','/v1/pages/'+S.activeId+'/fill',{body:{ref,value:inp.value}}));setStatus('Filled '+ref);}catch(er){setStatus(reason(er),true);}}));}if(tag==='select'||role==='combobox'){const inp=el('input');inp.placeholder='Option value';row.append(inp,btn('Select',async()=>{try{await recordInsp('select',S.activeId,{ref},()=>api('POST','/v1/pages/'+S.activeId+'/select',{body:{ref,value:inp.value}}));setStatus('Selected '+ref);}catch(er){setStatus(reason(er),true);}}));}}return row;}));}")
+  bp_lit(b, "async function captureSnap(){try{const id=needPage();S.snap=await recordInsp('snapshot',id,{},()=>api('GET','/v1/pages/'+id+'/snapshot'));renderSnap();setStatus('Snapshot captured.');}catch(e){setStatus(reason(e),true);}}")
+  bp_lit(b, "$('snapBtn').onclick=()=>captureSnap();$('snapFilter').oninput=()=>renderSnap();")
+  bp_lit(b, "$('findBtn').onclick=async()=>{try{const id=needPage();const r=await api('POST','/v1/pages/'+id+'/find',{body:{value:$('snapFilter').value}});$('cdpOut').textContent=JSON.stringify(r,null,2);}catch(e){setStatus(reason(e),true);}};")
+
+  // Cookies & Storage
+  bp_lit(b, "$('getCookiesBtn').onclick=async()=>{try{const id=needPage();$('stateBox').value=JSON.stringify(await api('GET','/v1/pages/'+id+'/cookies'),null,2);}catch(e){setStatus(reason(e),true);}};")
+  bp_lit(b, "$('putCookiesBtn').onclick=async()=>{try{const id=needPage();const v=JSON.parse($('stateBox').value);await api('PUT','/v1/pages/'+id+'/cookies',{body:Array.isArray(v)?v:v.cookies});setStatus('Cookies updated');}catch(e){setStatus(reason(e),true);}};")
+  bp_lit(b, "$('getStorageBtn').onclick=async()=>{try{const id=needPage();$('stateBox').value=JSON.stringify(await api('GET','/v1/pages/'+id+'/storage'),null,2);}catch(e){setStatus(reason(e),true);}};")
+  bp_lit(b, "$('putStorageBtn').onclick=async()=>{try{const id=needPage();await api('PUT','/v1/pages/'+id+'/storage',{body:JSON.parse($('stateBox').value)});setStatus('Storage restored');}catch(e){setStatus(reason(e),true);}};")
+
+  // CDP Console
+  bp_lit(b, "document.querySelectorAll('.cdp-pre').forEach(b=>b.onclick=()=>{$('cdpMethod').value=b.dataset.m;$('cdpParams').value=b.dataset.p;});")
+  bp_lit(b, "$('cdpSendBtn').onclick=async()=>{const t0=performance.now();try{const id=needPage();const method=$('cdpMethod').value.trim();const parameters=JSON.parse($('cdpParams').value||'{}');const r=await api('POST','/v1/pages/'+id+'/cdp',{body:{method,parameters}});$('cdpOut').textContent='200 OK ('+Math.round(performance.now()-t0)+' ms)\\n'+JSON.stringify(r,null,2);}catch(e){$('cdpOut').textContent='ERROR '+(e.status||'')+' ('+Math.round(performance.now()-t0)+' ms)\\n'+JSON.stringify(e.data||{message:e.message},null,2);}};")
+  bp_lit(b, "$('evalBtn').onclick=async()=>{const t0=performance.now();try{const id=needPage();const r=await recordInsp('evaluate',id,{},()=>api('POST','/v1/pages/'+id+'/evaluate',{body:{expression:$('evalInput').value||'document.title'}}));$('cdpOut').textContent='200 OK ('+Math.round(performance.now()-t0)+' ms)\\n'+JSON.stringify(r,null,2);}catch(e){$('cdpOut').textContent='ERROR '+(e.status||'')+'\\n'+JSON.stringify(e.data||{message:e.message},null,2);}};")
+  return 0
+}
+
+//@needs heap
+fn panel_write_js_presets(b: Int) -> Int {
+  // Sub-tabs
+  bp_lit(b, "$('tabWsBtn').onclick=()=>{$('paneWs').classList.remove('hide');$('paneRt').classList.add('hide');$('tabWsBtn').classList.add('act');$('tabRtBtn').classList.remove('act');};")
+  bp_lit(b, "$('tabRtBtn').onclick=()=>{$('paneRt').classList.remove('hide');$('paneWs').classList.add('hide');$('tabRtBtn').classList.add('act');$('tabWsBtn').classList.remove('act');};")
+
+  // Workspaces
+  bp_lit(b, "function renderWs(){const box=$('wsList');box.replaceChildren(...wsStore.list().map(k=>{const row=el('div','','item');row.append(el('strong',k));const acts=el('div','','row');acts.append(btn('Restore',()=>restoreWs(k),'pri sm'),btn('Rename',()=>{try{wsStore.rename(k,$('wsName').value);renderWs();$('wsStatus').textContent='Renamed';}catch(e){$('wsStatus').textContent=e.message;}}),btn('Delete',()=>{wsStore.remove(k);renderWs();},'dng sm'));row.append(acts);return row;}));}")
+  bp_lit(b, "async function restoreWs(key){const item=wsStore.get(key);const res=$('wsResults');const rows=item.tabs.map(t=>({...t,state:'Pending',pageId:''}));const nodes=rows.map(r=>el('li',(r.title||r.url)+' - Pending'));res.replaceChildren(...nodes);const openOne=async i=>{rows[i].state='Opening';nodes[i].textContent=(rows[i].title||rows[i].url)+' - Opening';try{const r=await api('POST','/v1/pages',{body:{url:rows[i].url}});rows[i].pageId=r.pageId;rows[i].state='Opened';nodes[i].textContent=(rows[i].title||rows[i].url)+' - Opened';}catch(e){rows[i].state=reason(e);nodes[i].replaceChildren(el('span',(rows[i].title||rows[i].url)+' - '+rows[i].state+' '),btn('Retry',()=>openOne(i)));}};for(let i=0;i<rows.length;i++)await openOne(i);if(rows[item.active]?.pageId){S.activeId=rows[item.active].pageId;rows[item.active].state='Selected';nodes[item.active].textContent=(rows[item.active].title||rows[item.active].url)+' - Selected';}await refreshTabs();}")
+  bp_lit(b, "$('wsSaveBtn').onclick=async()=>{try{const tabs=await api('GET','/v1/tabs');const active=Math.max(0,tabs.findIndex(t=>t.targetId===S.activeId));wsStore.save($('wsName').value,valWs({tabs,active}));$('wsStatus').textContent='Saved';renderWs();}catch(e){$('wsStatus').textContent=e.message;}};")
+
+  // Routines
+  bp_lit(b, "$('rtEditor').value=JSON.stringify([{op:'fill',url:'https://example.org/',role:'textbox',name:'Search',input:'query'},{op:'click',url:'https://example.org/',role:'button',name:'Search'}],null,2);")
+  bp_lit(b, "function resetRt(){if(S.rtRun){S.rtRun.abort();S.rtRun=null;}$('rtForm').replaceChildren();$('rtStatus').textContent='';}")
+  bp_lit(b, "function renderRt(){const box=$('rtList');box.replaceChildren(...rtStore.list().map(k=>{const row=el('div','','item');row.append(el('span',k),btn('Load',()=>{resetRt();$('rtName').value=k;$('rtEditor').value=JSON.stringify(rtStore.get(k),null,2);}));return row;}));}")
+  bp_lit(b, "$('rtSaveBtn').onclick=()=>{try{rtStore.save($('rtName').value,JSON.parse($('rtEditor').value));renderRt();$('rtStatus').textContent='Saved';}catch(e){$('rtStatus').textContent=e.message;}};")
+  bp_lit(b, "$('rtDelBtn').onclick=()=>{try{rtStore.remove($('rtName').value);renderRt();resetRt();$('rtStatus').textContent='Deleted';}catch(e){$('rtStatus').textContent=e.message;}};")
+  bp_lit(b, "$('rtPreviewBtn').onclick=()=>{resetRt();let steps,pageId;try{steps=valRt(JSON.parse($('rtEditor').value));pageId=needPage();}catch(e){$('rtStatus').textContent=e.message;return;}const form=$('rtForm');form.append(el('pre','Page '+pageId+'\\n'+JSON.stringify(steps,null,2)));const fields=new Map();for(const st of steps)if(st.input&&!fields.has(st.input)){const inp=el('input');inp.autocomplete='off';const lbl=el('label',st.input+' ');lbl.append(inp);fields.set(st.input,inp);form.append(lbl);}let done=0,vals=null,busy=false;form.append(btn('Run / retry stopped step',async()=>{if(busy)return;if(!S.rtRun){S.rtRun=new AbortController();vals=new Map([...fields].map(([k,f])=>[k,f.value]));fields.forEach(f=>{f.value='';f.disabled=true;});}busy=true;try{const sig=S.rtRun.signal;while(!sig.aborted&&done<steps.length){const st=steps[done];$('rtStatus').textContent=done+'/'+steps.length+' Running '+st.op;if(st.op==='navigate'){await api('POST','/v1/pages/'+pageId+'/navigate',{body:{url:st.url},signal:sig});}else{const snap=await api('GET','/v1/pages/'+pageId+'/snapshot',{signal:sig});if(sig.aborted)return;const cur=webUrl(snap.url);cur.search=cur.hash='';if(cur.href!==st.url||snap.truncated||snap.sensitive){$('rtStatus').textContent=done+'/'+steps.length+' Page changed, incomplete or sensitive';return;}const ms=(snap.elements||[]).filter(e=>e.role===st.role&&e.name===st.name);if(ms.length!==1){$('rtStatus').textContent=done+'/'+steps.length+(ms.length?' Ambiguous target':' Missing target');return;}const t=ms[0];if(!t.reference||t.disabled||t.sensitive||t.type==='password'){$('rtStatus').textContent=done+'/'+steps.length+' Unavailable or sensitive target';return;}const body={ref:t.reference};if(st.input)body.value=vals.get(st.input);await api('POST','/v1/pages/'+pageId+'/'+st.op,{body,signal:sig});}done++;}if(vals)vals.clear();$('rtStatus').textContent=done+'/'+steps.length+(sig.aborted?' Cancelled':' Complete');}catch(e){$('rtStatus').textContent=done+'/'+steps.length+' '+reason(e);}finally{busy=false;}},'pri sm'),btn('Cancel',()=>{if(S.rtRun){S.rtRun.abort();if(vals)vals.clear();$('rtStatus').textContent='Cancelled';}}));};")
+
+  // Export / Import JSON presets
+  bp_lit(b, "$('expPresetsBtn').onclick=()=>{const data=JSON.stringify({version:'arcana.v1',workspaces:wsStore.all(),routines:rtStore.all()},null,2);const blob=new Blob([data],{type:'application/json'});const a=el('a');a.href=URL.createObjectURL(blob);a.download='arcana-presets.json';a.click();setTimeout(()=>URL.revokeObjectURL(a.href),1000);setStatus('Exported presets JSON.');};")
+  bp_lit(b, "$('impPresetsBtn').onclick=()=>$('impFile').click();")
+  bp_lit(b, "$('impFile').onchange=async ev=>{const f=ev.target.files?.[0];if(!f)return;try{const j=JSON.parse(await f.text());if(Array.isArray(j.workspaces))j.workspaces.forEach(([k,v])=>wsStore.save(k,v));if(Array.isArray(j.routines))j.routines.forEach(([k,v])=>rtStore.save(k,v));renderWs();renderRt();setStatus('Imported presets JSON.');}catch(e){setStatus('Import failed: '+e.message,true);}ev.target.value='';};")
+
+  // Token init (fragment #token=... scrubbed from URL bar immediately; sessionStorage only)
+  bp_lit(b, "$('tokToggle').onclick=()=>{const inp=$('tokInput');const p=inp.type==='password';inp.type=p?'text':'password';$('tokToggle').textContent=p?'Hide':'Show';};")
+  bp_lit(b, "$('connectBtn').onclick=()=>{S.token=$('tokInput').value.trim();try{sessionStorage.setItem('arcana.panel.token',S.token);}catch{}checkHealth();};")
+  bp_lit(b, "$('clearTokBtn').onclick=()=>{S.token='';$('tokInput').value='';disconnectWs();try{sessionStorage.removeItem('arcana.panel.token');}catch{}$('healthPill').textContent='Disconnected';$('healthPill').className='pill';setStatus('Token cleared.');};")
+  bp_lit(b, "$('inspClearBtn').onclick=()=>{S.insp=[];renderInsp();};")
+  bp_lit(b, "renderWs();renderRt();renderInsp();")
+  bp_lit(b, "if(location.hash.length>1){const hp=new URLSearchParams(location.hash.slice(1));const ft=hp.get('token');if(ft){S.token=ft;try{sessionStorage.setItem('arcana.panel.token',ft);}catch{}history.replaceState(null,'',location.pathname+location.search);}}")
+  bp_lit(b, "if(!S.token){try{S.token=sessionStorage.getItem('arcana.panel.token')||'';}catch{}}")
+  bp_lit(b, "if(S.token){$('tokInput').value=S.token;checkHealth();}")
+  bp_lit(b, "})();</script></body></html>")
+  return 0
+}
+
+// Build complete HTTP/1.1 200 text/html response for GET /panel.
+// Takes ZERO server configuration/token parameters to guarantee zero token leakage.
+//@needs heap
+fn panel_build_http_resp() -> Int {
+  let body_b = buf_with_cap(24576)
+  panel_write_head_css(body_b)
+  panel_write_body(body_b)
+  panel_write_js_core(body_b)
+  panel_write_js_features(body_b)
+  panel_write_js_presets(body_b)
+  let body = buf_to_str(body_b)
+  buf_free(body_b)
+
+  let blen = r4_len(body)
+  let hb = buf_with_cap(blen + 512)
+  bp_lit(hb, "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\n")
+  bp_lit(hb, "Cache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\n")
+  bp_lit(hb, "Referrer-Policy: no-referrer\r\n")
+  bp_lit(hb, "Content-Security-Policy: default-src 'self'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src 'self' blob: data:; connect-src 'self' ws: wss:; base-uri 'none'; frame-ancestors 'none'\r\n")
+  bp_lit(hb, "Content-Length: ")
+  buf_push_i32(hb, blen)
+  bp_lit(hb, "\r\nConnection: close\r\n\r\n")
+  buf_push_str(hb, body)
+  r4_free(body)
+  let resp = buf_to_str(hb)
+  buf_free(hb)
+  return resp
+}

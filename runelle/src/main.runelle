@@ -1,0 +1,405 @@
+// Arcana Runelle 1.1.0: Native CLI Entry Point (Exact parity with src/Arcana.Cli/Program.cs)
+program
+
+extern fn r4_alloc(bytes: Int) -> Int
+extern fn r4_free(h: Int) -> Int
+extern fn r4_len(h: Int) -> Int
+extern fn r4_get8(h: Int, idx: Int) -> Int
+extern fn r4_set8(h: Int, idx: Int, v: Int) -> Int
+extern fn r4_get32(h: Int, idx: Int) -> Int
+extern fn r4_set32(h: Int, idx: Int, v: Int) -> Int
+
+//@needs heap, io
+fn cli_print_help() -> Int {
+  println_lit("Arcana Browser runtime (Runelle 1.1.0 native)")
+  println_lit("  api|run [--backend=folio] [--folio-broker=PATH] [--folio-allow-origin=HTTPS_URL]... [--profile=DIR] [--port=PORT] [--token=TOKEN] [--allow-private-network]")
+  println_lit("  panel [--port=PORT]")
+  println_lit("  snapshot URL [--backend=folio] [--folio-broker=PATH] [--folio-allow-origin=HTTPS_URL]... [--allow-private-network]")
+  println_lit("  doctor")
+  println_lit("  fallback https://example.com")
+  return 0
+}
+
+//@needs env, fs, heap, io
+fn cli_print_doctor() -> Int {
+  println_lit("Arcana default engine: folio")
+  let found = arc_resolve_folio_broker(0)
+  let b = buf_new()
+  bp_lit(b, "Default engine: Folio (")
+  if found > 0 {
+    buf_push_str(b, found)
+    r4_free(found)
+  } else {
+    bp_lit(b, "not resolved")
+  }
+  bp_lit(b, ")")
+  let line = buf_to_str(b)
+  buf_free(b)
+  io_println(line)
+  r4_free(line)
+  println_lit("Default-browser fallback: OS default handler, opened only by explicit caller request")
+  println_lit("Default policy: loopback only, one worker, and private-network access disabled.")
+  return 0
+}
+
+//@needs heap, io
+fn cli_fail_msg(msg_h: Int) -> Int {
+  eprint_lit("Arcana: ")
+  eprintln_s(msg_h)
+  return 1
+}
+
+//@needs heap, io
+fn cli_fail_lit(msg_lit: Int) -> Int {
+  let rc = cli_fail_msg(msg_lit)
+  r4_free(msg_lit)
+  return rc
+}
+
+// Parse --name=VALUE out of args_vec[start..len). Returns owned string handle or 0. Frees name_lit.
+//@needs heap
+fn cli_get_opt(args_vec: Int, start: Int, name_lit: Int) -> Int {
+  let pb = buf_new()
+  bp_lit(pb, "--")
+  buf_push_str(pb, name_lit)
+  bp_lit(pb, "=")
+  let pfx = buf_to_str(pb)
+  buf_free(pb)
+  r4_free(name_lit)
+  let plen = r4_len(pfx)
+  let mut i = start
+  while i < vec_len(args_vec) {
+    let a = vec_get(args_vec, i)
+    if s_starts_ci(a, pfx) != 0 {
+      r4_free(pfx)
+      return str_slice(a, plen, r4_len(a))
+    }
+    i = i + 1
+  }
+  r4_free(pfx)
+  return 0
+}
+
+// Validate & build ArcanaOptions from CLI args_vec[start..len).
+// Returns opts handle on success, or -1 (error already printed to stderr).
+//@needs env, fs, heap, io
+fn cli_parse_opts(args_vec: Int, start: Int, parent_pid: Int, need_token: Int) -> Int {
+  let backend = cli_get_opt(args_vec, start, "backend")
+  if backend > 0 {
+    let ok = s_eq_ci_lit(backend, "folio")
+    r4_free(backend)
+    if ok == 0 {
+      cli_fail_lit("This Arcana Runelle package supports only the Folio backend.")
+      return -1
+    }
+  }
+  let opts = opts_new()
+  r4_set32(opts, 7, parent_pid)
+
+  let mut allow_priv = 0
+  let origins = r4_get32(opts, 2)
+  let mut i = start
+  while i < vec_len(args_vec) {
+    let a = vec_get(args_vec, i)
+    if s_eq_ci_lit(a, "--allow-private-network") != 0 {
+      allow_priv = 1
+    } else if s_starts_ci_lit(a, "--folio-allow-origin=") != 0 {
+      let val = str_slice(a, 21, r4_len(a))
+      vec_push(origins, val)
+    }
+    i = i + 1
+  }
+  r4_set32(opts, 4, allow_priv)
+
+  // Validate allowed origins BEFORE resolving/spawning broker
+  i = 0
+  while i < vec_len(origins) {
+    if arc_validate_folio_origin(vec_get(origins, i), allow_priv) == 0 {
+      opts_free(opts)
+      cli_fail_lit("Folio allowed origins must be HTTPS origins or path prefixes without credentials, query, or fragment.")
+      return -1
+    }
+    i = i + 1
+  }
+
+  let port_s = cli_get_opt(args_vec, start, "port")
+  if port_s > 0 {
+    let ok_box = r4_alloc(4)
+    let pv = s_parse_i32_checked(port_s, ok_box)
+    let ok = r4_get32(ok_box, 0)
+    r4_free(ok_box)
+    r4_free(port_s)
+    if ok == 0 || pv < 0 || pv > 65535 {
+      opts_free(opts)
+      cli_fail_lit("Port must be between 0 and 65535.")
+      return -1
+    }
+    r4_set32(opts, 5, pv)
+  }
+
+  let prof = cli_get_opt(args_vec, start, "profile")
+  if prof > 0 && s_is_blank(prof) == 0 {
+    r4_set32(opts, 3, prof)
+  } else if prof > 0 {
+    r4_free(prof)
+  }
+
+  if need_token != 0 {
+    let tok = cli_get_opt(args_vec, start, "token")
+    if tok > 0 && s_is_blank(tok) == 0 {
+      r4_set32(opts, 6, tok)
+    } else {
+      if tok > 0 { r4_free(tok) }
+      r4_set32(opts, 6, arc_rand_token64())
+    }
+  }
+
+  let mut exp_broker = cli_get_opt(args_vec, start, "folio-broker")
+  if exp_broker <= 0 {
+    exp_broker = cli_get_opt(args_vec, start, "folio-executable")
+  }
+  if exp_broker <= 0 {
+    exp_broker = cli_get_opt(args_vec, start, "executable")
+  }
+  let resolved = arc_resolve_folio_broker(exp_broker)
+  if exp_broker > 0 { r4_free(exp_broker) }
+  if resolved <= 0 {
+    opts_free(opts)
+    cli_fail_lit("The Folio content broker executable was not found.")
+    return -1
+  }
+  r4_set32(opts, 1, resolved)
+  return opts
+}
+
+//@needs clock, env, fs, heap, io, proc
+fn cli_cmd_api(args_vec: Int, start: Int, parent_pid: Int) -> Int {
+  let opts = cli_parse_opts(args_vec, start, parent_pid, 1)
+  if opts <= 0 { return 1 }
+  let herr = broker_verify_startup(opts)
+  if herr != 0 {
+    cli_fail_msg(r4_get32(herr, 2))
+    berr_free(herr)
+    opts_free(opts)
+    return 1
+  }
+  let rc = srv_run_api(opts)
+  opts_free(opts)
+  return rc
+}
+
+//@needs clock, env, fs, heap, io, proc
+fn cli_cmd_snapshot(url_h: Int, args_vec: Int, start: Int, parent_pid: Int) -> Int {
+  let opts = cli_parse_opts(args_vec, start, parent_pid, 0)
+  if opts <= 0 { return 1 }
+  let herr = broker_verify_startup(opts)
+  if herr != 0 {
+    cli_fail_msg(r4_get32(herr, 2))
+    berr_free(herr)
+    opts_free(opts)
+    return 1
+  }
+  let page = page_new(opts)
+  if page <= 0 {
+    opts_free(opts)
+    return cli_fail_lit("Unable to start the Folio broker.")
+  }
+  let hrep = broker_sync_req(page, "hello", 0)
+  if hrep <= 0 {
+    page_free(page)
+    opts_free(opts)
+    return cli_fail_lit("Folio broker closed during hello handshake.")
+  }
+  let hdoc = jr_parse(hrep)
+  r4_free(hrep)
+  let hval = broker_validate_hello(hdoc, opts_network_enabled(opts))
+  jr_free(hdoc)
+  if hval != 0 {
+    cli_fail_msg(r4_get32(hval, 2))
+    berr_free(hval)
+    page_free(page)
+    opts_free(opts)
+    return 1
+  }
+
+  let mut nrep = -1
+  if s_eq_lit(url_h, "about:blank") != 0 {
+    let bhtml = broker_blank_html()
+    let lf = srv_build_load_fields(bhtml)
+    r4_free(bhtml)
+    nrep = broker_sync_req(page, "load", lf)
+    r4_free(lf)
+  } else {
+    if opts_network_enabled(opts) == 0 {
+      page_free(page)
+      opts_free(opts)
+      return cli_fail_lit("Folio navigation requires an explicit HTTPS origin policy.")
+    }
+    let uf = srv_build_url_fields(url_h)
+    nrep = broker_sync_req(page, "navigate", uf)
+    r4_free(uf)
+  }
+  if nrep <= 0 {
+    page_free(page)
+    opts_free(opts)
+    return cli_fail_lit("Folio broker failed during navigation.")
+  }
+  let ndoc = jr_parse(nrep)
+  r4_free(nrep)
+  let nerr = broker_check_ok(ndoc)
+  jr_free(ndoc)
+  if nerr != 0 {
+    cli_fail_msg(r4_get32(nerr, 2))
+    berr_free(nerr)
+    page_free(page)
+    opts_free(opts)
+    return 1
+  }
+
+  let srep = broker_sync_req(page, "snapshot", 0)
+  if srep <= 0 {
+    page_free(page)
+    opts_free(opts)
+    return cli_fail_lit("Folio broker failed during snapshot.")
+  }
+  let sdoc = jr_parse(srep)
+  r4_free(srep)
+  let serr = broker_check_ok(sdoc)
+  if serr != 0 {
+    jr_free(sdoc)
+    cli_fail_msg(r4_get32(serr, 2))
+    berr_free(serr)
+    page_free(page)
+    opts_free(opts)
+    return 1
+  }
+  let out_json = broker_rewrite_snapshot(page, sdoc)
+  jr_free(sdoc)
+  page_free(page)
+  opts_free(opts)
+  if out_json <= 0 {
+    return cli_fail_lit("Folio broker did not return a page snapshot.")
+  }
+  io_println(out_json)
+  r4_free(out_json)
+  return 0
+}
+
+//@needs heap, io
+fn cli_cmd_panel(args_vec: Int, start: Int) -> Int {
+  let mut port = 8765
+  let port_s = cli_get_opt(args_vec, start, "port")
+  if port_s > 0 {
+    let ok_box = r4_alloc(4)
+    let pv = s_parse_i32_checked(port_s, ok_box)
+    let ok = r4_get32(ok_box, 0)
+    r4_free(ok_box)
+    r4_free(port_s)
+    if ok == 0 || pv < 0 || pv > 65535 {
+      return cli_fail_lit("Port must be between 0 and 65535.")
+    }
+    port = pv
+  }
+  let ub = buf_new()
+  bp_lit(ub, "Arcana Control Panel (loopback-only): http://127.0.0.1:")
+  if port > 0 {
+    buf_push_i32(ub, port)
+  } else {
+    bp_lit(ub, "<PORT>")
+  }
+  bp_lit(ub, "/panel")
+  let url_line = buf_to_str(ub)
+  buf_free(ub)
+  io_println(url_line)
+  r4_free(url_line)
+
+  let sb = buf_new()
+  bp_lit(sb, "Start API server: arcana api --port=")
+  buf_push_i32(sb, port)
+  let start_line = buf_to_str(sb)
+  buf_free(sb)
+  io_println(start_line)
+  r4_free(start_line)
+
+  println_lit("Auth: paste the Bearer token from the startup JSON line into the panel, or open /panel#token=<TOKEN> (fragment is scrubbed client-side; /panel never embeds or leaks the server token).")
+  println_lit("WebSocket /v1/events accepts Authorization: Bearer <TOKEN> or Sec-WebSocket-Protocol: arcana-v1, arcana-bearer.<TOKEN>.")
+  if port == 0 {
+    println_lit("Note: --port=0 selects an ephemeral port; substitute the port printed in the startup JSON endpoint field.")
+  }
+  return 0
+}
+
+//@needs clock, env, fs, heap, io, proc
+fn main() -> Int {
+  let argc = io_argc()
+  let args_vec = vec_new()
+  let mut parent_pid = 0
+  let mut i = 1
+  while i < argc {
+    let raw = io_argv(i)
+    if s_starts_lit(raw, "--arcana-parent-pid=") != 0 {
+      let pid_s = str_slice(raw, 20, r4_len(raw))
+      let ok_box = r4_alloc(4)
+      let pv = s_parse_i32_checked(pid_s, ok_box)
+      let ok = r4_get32(ok_box, 0)
+      r4_free(ok_box)
+      r4_free(pid_s)
+      r4_free(raw)
+      if ok != 0 && pv > 0 {
+        parent_pid = pv
+      }
+    } else {
+      vec_push(args_vec, raw)
+    }
+    i = i + 1
+  }
+
+  let nargs = vec_len(args_vec)
+  if nargs == 0 {
+    vec_free(args_vec)
+    return cli_print_help()
+  }
+  let cmd = vec_get(args_vec, 0)
+  if s_eq_ci_lit(cmd, "help") != 0 || s_eq_lit(cmd, "--help") != 0 || s_eq_lit(cmd, "-h") != 0 {
+    let mut k = 0
+    while k < nargs { r4_free(vec_get(args_vec, k)) k = k + 1 }
+    vec_free(args_vec)
+    return cli_print_help()
+  }
+
+  // If parent PID already gone, exit 130 immediately (matching Program.cs WatchParent)
+  if parent_pid > 0 && arc_pid_alive(parent_pid) == 0 {
+    let mut k = 0
+    while k < nargs { r4_free(vec_get(args_vec, k)) k = k + 1 }
+    vec_free(args_vec)
+    return 130
+  }
+
+  let mut rc = 0
+  if s_eq_ci_lit(cmd, "doctor") != 0 {
+    rc = cli_print_doctor()
+  } else if s_eq_ci_lit(cmd, "panel") != 0 {
+    rc = cli_cmd_panel(args_vec, 1)
+  } else if s_eq_ci_lit(cmd, "api") != 0 || s_eq_ci_lit(cmd, "run") != 0 {
+    rc = cli_cmd_api(args_vec, 1, parent_pid)
+  } else if s_eq_ci_lit(cmd, "snapshot") != 0 && nargs >= 2 {
+    rc = cli_cmd_snapshot(vec_get(args_vec, 1), args_vec, 2, parent_pid)
+  } else if s_eq_ci_lit(cmd, "fallback") != 0 && nargs == 2 {
+    let u = vec_get(args_vec, 1)
+    if arc_validate_fallback_url(u) == 0 {
+      rc = cli_fail_lit("Fallback only accepts http or https URLs.")
+    } else if arc_open_url(u) != 0 {
+      rc = cli_fail_lit("OS could not open the default browser.")
+    }
+  } else {
+    eprint_lit("Unknown command '")
+    r4_eprint_h(cmd)
+    eprintln_lit("'.")
+    rc = 2
+  }
+
+  let mut k = 0
+  while k < nargs { r4_free(vec_get(args_vec, k)) k = k + 1 }
+  vec_free(args_vec)
+  return rc
+}
